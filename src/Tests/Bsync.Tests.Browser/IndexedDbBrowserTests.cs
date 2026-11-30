@@ -468,6 +468,26 @@ public sealed class IndexedDbBrowserTests(BrowserFixture fixture)
         Assert.Equal(["kept:1048576", "completed:True", $"size:{2 * 1024 * 1024}"], resumed);
     }
 
+    [Theory(DisplayName = "E1: tabs sharing a replica hear each other's changes and sync requests over a BroadcastChannel, never their own")]
+    [MemberData(nameof(Browsers))]
+    public async Task PeerChannelConnectsTabs(string browser)
+    {
+        var (context, first) = await NewDeviceAsync(browser);
+        await using var _ = context;
+        var second = await HarnessPage.OpenAsync(context, fixture.BaseAddress);
+        var name = Unique("peers");
+
+        Assert.Equal("open", await first.CallAsync("PeerOpen", name));
+        Assert.Equal("open", await second.CallAsync("PeerOpen", name));
+        await first.CallAsync("PeerPost", 0, "a,b");
+        var heard = await second.CallAsync("PeerReceived", 5000);
+        var own = await first.CallAsync("PeerReceived", 300);
+        await second.CallAsync("PeerPost", 1, "");
+        var requested = await first.CallAsync("PeerReceived", 5000);
+
+        Assert.Equal(("Changed:a,b", "", "SyncRequested:"), (heard, own, requested));
+    }
+
     [Theory(DisplayName = "B6: the browser blob store removes import staging a crash left behind, and keeps live staging and partials")]
     [MemberData(nameof(Browsers))]
     public async Task AbandonedImportStagingIsCollected(string browser)

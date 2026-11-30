@@ -43,8 +43,19 @@ public sealed record SyncSessionOptions<TDocument>
     /// <summary>Longest retry delay. Default 5 minutes.</summary>
     public TimeSpan MaxBackoff { get; init; } = TimeSpan.FromMinutes(5);
 
-    /// <summary>How often a follower (no lease) announces possible changes made by the owner. Default 2 seconds.</summary>
+    /// <summary>
+    /// How often a follower (no lease) tries to take the lease. Without <see cref="OpenPeerChannel"/> each try also
+    /// announces possible changes made by the owner. Default 2 seconds.
+    /// </summary>
     public TimeSpan FollowerRefresh { get; init; } = TimeSpan.FromSeconds(2);
+
+    /// <summary>
+    /// Opens the channel between sessions sharing the account's replica (E1; the browser uses a BroadcastChannel). With a
+    /// channel, every committed change is announced to the other sessions with its ids, a follower raises
+    /// <see cref="SyncSession{TDocument}.Changed"/> only for real changes (not on every <see cref="FollowerRefresh"/>), and
+    /// a follower's local write asks the lease holder to sync at once instead of at its next interval. Default: none.
+    /// </summary>
+    public Func<string, CancellationToken, Task<ISyncPeerChannel?>>? OpenPeerChannel { get; init; }
 
     /// <summary>Time source for delays (tests use a fake). Default <see cref="TimeProvider.System"/>.</summary>
     public TimeProvider TimeProvider { get; init; } = TimeProvider.System;

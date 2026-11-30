@@ -56,6 +56,30 @@ public sealed class ResetTests
         Assert.Null(server.Server.GetVersion("created-after-backup"));
     }
 
+    [Fact(DisplayName = "P12: the resnapshot sweep continues after each batch and ends with one pass from the start")]
+    public async Task SweepContinuesAfterEachBatch()
+    {
+        var server = InMemorySyncServerRef.Create();
+        var a = new TestReplica(server, "a", options: new SyncOptions<Note> { PullBatchSize = 2 });
+        await a.Engine.WriteAsync(new Note { Id = "kept" });
+        await a.Engine.SyncAsync();
+        var backup = server.Server.CreateBackup();
+        foreach (var id in new[] { "n1", "n2", "n3", "n4", "n5" })
+        {
+            await a.Engine.WriteAsync(new Note { Id = id });
+        }
+
+        await a.Engine.SyncForAsync(TimeSpan.FromSeconds(30));
+        server.Restore(backup);
+        a.Store.StaleRequests.Clear();
+
+        var result = await a.Engine.SyncForAsync(TimeSpan.FromSeconds(30));
+
+        Assert.Equal(5, result.MissingAfterReset);
+        Assert.Equal([null, "n2", "n4", "n5", null], a.Store.StaleRequests);
+        Assert.Equal(["kept"], (await a.Engine.QueryAsync(includeDeleted: true)).Select(n => n.Id));
+    }
+
     [Fact(DisplayName = "I10 I14: an unknown reset reason is handled like an epoch reset: records are hidden, never removed")]
     public async Task UnknownReasonHides()
     {

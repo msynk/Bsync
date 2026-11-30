@@ -639,11 +639,21 @@ export async function pending(handle, collection, limit, exclude) {
   return JSON.stringify(await unsealAll(handle, collection, await collect(index, prefix(collection), limit, (r) => !excluded.has(r.id))));
 }
 
-export async function stale(handle, collection, generation, limit) {
+export async function stale(handle, collection, generation, limit, afterId) {
   const db = await connection(handle);
   const g = BigInt(generation);
   const index = db.transaction("records", "readonly").objectStore("records").index("stale");
-  return JSON.stringify(await unsealAll(handle, collection, await collect(index, prefix(collection), limit, (r) => BigInt(r.generation) < g)));
+  // P12: continue after the last id of the previous batch instead of rescanning from the first record.
+  const range = afterId === null || afterId === undefined
+    ? prefix(collection)
+    : IDBKeyRange.bound([collection, afterId], [collection, []], true, false);
+  return JSON.stringify(await unsealAll(handle, collection, await collect(index, range, limit, (r) => BigInt(r.generation) < g)));
+}
+
+// P12: the number of live documents, counted by the index without reading or decrypting them.
+export async function countLive(handle, collection) {
+  const db = await connection(handle);
+  return await request(db.transaction("records", "readonly").objectStore("records").index("live").count(prefix(collection)));
 }
 
 export async function conflicts(handle, collection, limit) {
@@ -869,6 +879,36 @@ export function unwatchLifecycle(id) {
   if (stop) {
     watches.delete(id);
     stop();
+  }
+}
+
+// ---- Cross-tab signals (E1): one BroadcastChannel per replica and collection. A channel object never receives its
+// own messages, so a tab hears only the others.
+const peerChannels = new Map();
+let nextPeer = 1;
+
+export function openPeerChannel(name, dotnetRef) {
+  if (typeof BroadcastChannel === "undefined") return 0;
+  const channel = new BroadcastChannel(`bsync-peers-${name}`);
+  channel.onmessage = event => {
+    const data = event.data;
+    if (!data || !Number.isInteger(data.signal) || !Array.isArray(data.ids)) return;
+    dotnetRef.invokeMethodAsync("Receive", data.signal, data.ids.filter(id => typeof id === "string")).catch(() => { });
+  };
+  const id = nextPeer++;
+  peerChannels.set(id, channel);
+  return id;
+}
+
+export function postPeerMessage(id, signal, ids) {
+  try { peerChannels.get(id)?.postMessage({ signal, ids }); } catch { /* a hint; the next tick or interval covers it */ }
+}
+
+export function closePeerChannel(id) {
+  const channel = peerChannels.get(id);
+  if (channel) {
+    peerChannels.delete(id);
+    channel.close();
   }
 }
 

@@ -98,9 +98,15 @@ public sealed class SyncSession<TDocument> : IAsyncDisposable, ICoordinatedSessi
 
             var replica = await _options.OpenReplica(account, cancellationToken).ConfigureAwait(false);
             var stopping = new CancellationTokenSource();
+            ISyncPeerChannel? peers = null;
             try
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                if (_options.OpenPeerChannel is { } openPeers)
+                {
+                    peers = await openPeers(account, cancellationToken).ConfigureAwait(false);
+                }
+
                 var transport = new SessionTransport<TDocument>(() => _options.CreateTransport(account), stopping.Token, _replicationEnabled);
                 var engine = new SyncEngine<TDocument>(
                     replica.Store,
@@ -109,8 +115,17 @@ public sealed class SyncSession<TDocument> : IAsyncDisposable, ICoordinatedSessi
                     _options.Cloner,
                     _options.ConflictHandler,
                     _options.EngineOptions);
-                var subscription = engine.Observe(_ => Changed?.Invoke());
-                var started = new Active(account, replica, engine, transport, stopping, subscription);
+                var subscription = engine.Observe(change =>
+                {
+                    Changed?.Invoke();
+                    peers?.Post(new SyncPeerMessage(SyncPeerSignal.Changed, change.Ids));
+                });
+                var started = new Active(account, replica, engine, transport, stopping, subscription) { Peers = peers };
+                if (peers is not null)
+                {
+                    peers.Received += message => OnPeerMessage(started, message);
+                }
+
                 _active = started;
                 SetStatus(SyncStatus.Starting);
                 if (_replicationEnabled) StartReplication(started);
@@ -129,6 +144,7 @@ public sealed class SyncSession<TDocument> : IAsyncDisposable, ICoordinatedSessi
                 else
                 {
                     stopping.Dispose();
+                    if (peers is not null) await peers.DisposeAsync().ConfigureAwait(false);
                     if (replica.Store is IAsyncDisposable disposable) await disposable.DisposeAsync().ConfigureAwait(false);
                 }
                 throw;
@@ -153,9 +169,36 @@ public sealed class SyncSession<TDocument> : IAsyncDisposable, ICoordinatedSessi
             {
                 SetStatus(_status with { Pending = pending });
             }
+
+            // A follower cannot push; ask the lease holder to, instead of leaving the write until its next interval (E1).
+            if (IsFollower(active))
+            {
+                active.Peers?.Post(new SyncPeerMessage(SyncPeerSignal.SyncRequested, []));
+            }
         }
 
         RequestSync();
+    }
+
+    private bool IsFollower(Active active) => _options.AcquireLease is not null && active.Lease is null;
+
+    /// <summary>Another session sharing the replica changed it, or asks the lease holder to sync (E1).</summary>
+    private void OnPeerMessage(Active active, SyncPeerMessage message)
+    {
+        if (!ReferenceEquals(_active, active))
+        {
+            return;
+        }
+
+        switch (message.Signal)
+        {
+            case SyncPeerSignal.Changed:
+                Changed?.Invoke();
+                break;
+            case SyncPeerSignal.SyncRequested when !IsFollower(active):
+                RequestSync();
+                break;
+        }
     }
 
     /// <inheritdoc />
@@ -484,6 +527,11 @@ public sealed class SyncSession<TDocument> : IAsyncDisposable, ICoordinatedSessi
         }
 
         active.Subscription.Dispose();
+        if (active.Peers is { } peers)
+        {
+            await peers.DisposeAsync().ConfigureAwait(false);
+        }
+
         if (active.Replica.Store is IAsyncDisposable disposable)
         {
             await disposable.DisposeAsync().ConfigureAwait(false);
@@ -888,9 +936,9 @@ public sealed class SyncSession<TDocument> : IAsyncDisposable, ICoordinatedSessi
         var previous = _status;
         _status = status;
 
-        // Timestamps alone are not a change worth announcing (F14). A follower's tick is: another tab may have changed the
-        // shared replica, so readers refresh.
-        if (status.State != SyncState.Follower && previous with { LastSynced = null, LastPulled = null, LastPushed = null } == status with { LastSynced = null, LastPulled = null, LastPushed = null })
+        // Timestamps alone are not a change worth announcing (F14). Without a peer channel a follower's tick is: another
+        // tab may have changed the shared replica, so readers refresh. With one, the changing tab announces itself (E1).
+        if ((status.State != SyncState.Follower || _active?.Peers is not null) && previous with { LastSynced = null, LastPulled = null, LastPushed = null } == status with { LastSynced = null, LastPulled = null, LastPushed = null })
         {
             return;
         }
@@ -927,6 +975,7 @@ public sealed class SyncSession<TDocument> : IAsyncDisposable, ICoordinatedSessi
         public Task? Loop { get; set; }
 
         public IAsyncDisposable? Lease { get; set; }
+        public ISyncPeerChannel? Peers { get; init; }
         public CancellationTokenRegistration LeaseObservation { get; set; }
         public CancellationTokenSource? NetworkStopping { get; set; }
     }

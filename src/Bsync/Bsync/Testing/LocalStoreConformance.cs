@@ -224,6 +224,27 @@ public static class LocalStoreConformance
             await Check.Throws<ArgumentOutOfRangeException>(() => store.GetStaleAsync(1, 0));
         }),
 
+        new("Store P12: a stale page continues after an id, and live documents are counted without reading them", async create =>
+        {
+            var store = await create();
+            await store.UpdateAsync(
+            [
+                Put(Dirty("a-old", 1) with { IsDirty = false, Generation = 0 }),
+                Put(Dirty("b-current", 1) with { IsDirty = false, Generation = 1 }),
+                Put(Dirty("c-old", 1) with { IsDirty = false, Generation = 0 }),
+                Put(Dirty("d-old", 1) with { IsDirty = false, Generation = 0 }),
+                Put(Dirty("e-dirty", 1) with { Generation = 0 }),
+                Put(new SyncRecord<ConformanceDocument>(new ConformanceDocument { Id = "f-deleted", Deleted = true, UpdatedAt = new HlcTimestamp(1, 0, "n") }, null, IsDirty: false) { Generation = 1 }),
+                Put(Dirty("g-missing", 1) with { IsDirty = false, Generation = 0, MissingAfterReset = true }),
+            ]);
+
+            Check.Sequence(["a-old", "c-old"], (await store.GetStaleAsync(1, 2, null)).Select(r => r.Current.Id));
+            Check.Sequence(["c-old", "d-old"], (await store.GetStaleAsync(1, 10, "a-old")).Select(r => r.Current.Id));
+            Check.Sequence(["d-old"], (await store.GetStaleAsync(1, 10, "c-old")).Select(r => r.Current.Id));
+            Check.Equal(0, (await store.GetStaleAsync(1, 10, "d-old")).Count);
+            Check.Equal(5, await store.CountLiveAsync()); // a, b, c, d and the dirty e; not the deleted or missing ones
+        }),
+
         new("Store I10 I11 I14: purge removes only clean records of older generations without a kept conflict", async create =>
         {
             var store = await create();

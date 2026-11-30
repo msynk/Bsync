@@ -299,18 +299,34 @@ public sealed class SqliteLocalStore<TDocument> : ILocalStore<TDocument>
     }
 
     /// <inheritdoc />
-    public async Task<IReadOnlyList<SyncRecord<TDocument>>> GetStaleAsync(long generation, int limit, CancellationToken cancellationToken = default)
+    public Task<IReadOnlyList<SyncRecord<TDocument>>> GetStaleAsync(long generation, int limit, CancellationToken cancellationToken = default) =>
+        GetStaleAsync(generation, limit, null, cancellationToken);
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<SyncRecord<TDocument>>> GetStaleAsync(long generation, int limit, string? afterId, CancellationToken cancellationToken = default)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
         await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
+        // The partial index bs_records_stale (collection, id_key) serves the continuation and the order.
         command.CommandText =
             $"SELECT {Columns} FROM bs_records WHERE collection = $c AND is_dirty = 0 AND missing = 0 AND generation < $g " +
-            "ORDER BY id_key LIMIT $n";
+            "AND ($after IS NULL OR id_key > $after) ORDER BY id_key LIMIT $n";
         command.Parameters.AddWithValue("$c", _collection);
         command.Parameters.AddWithValue("$g", generation);
+        command.Parameters.AddWithValue("$after", afterId is null ? DBNull.Value : OrdinalKey(afterId));
         command.Parameters.AddWithValue("$n", limit);
         return await ReadAllAsync(command, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async Task<int> CountLiveAsync(CancellationToken cancellationToken = default)
+    {
+        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = connection.CreateCommand();
+        command.CommandText = "SELECT COUNT(*) FROM bs_records WHERE collection = $c AND missing = 0 AND deleted = 0";
+        command.Parameters.AddWithValue("$c", _collection);
+        return Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false), CultureInfo.InvariantCulture);
     }
 
     /// <inheritdoc />

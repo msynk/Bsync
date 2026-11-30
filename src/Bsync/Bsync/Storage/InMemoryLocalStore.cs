@@ -162,6 +162,15 @@ public sealed class InMemoryLocalStore<TDocument> : ILocalStore<TDocument>
     }
 
     /// <inheritdoc />
+    public Task<int> CountLiveAsync(CancellationToken cancellationToken = default)
+    {
+        lock (_gate)
+        {
+            return Task.FromResult(_records.Values.Count(r => !r.MissingAfterReset && !r.Current.Deleted));
+        }
+    }
+
+    /// <inheritdoc />
     public Task<int> CountDirtyAsync(CancellationToken cancellationToken = default)
     {
         lock (_gate)
@@ -403,13 +412,18 @@ public sealed class InMemoryLocalStore<TDocument> : ILocalStore<TDocument>
     }
 
     /// <inheritdoc />
-    public Task<IReadOnlyList<SyncRecord<TDocument>>> GetStaleAsync(long generation, int limit, CancellationToken cancellationToken = default)
+    public Task<IReadOnlyList<SyncRecord<TDocument>>> GetStaleAsync(long generation, int limit, CancellationToken cancellationToken = default) =>
+        GetStaleAsync(generation, limit, null, cancellationToken);
+
+    /// <inheritdoc />
+    public Task<IReadOnlyList<SyncRecord<TDocument>>> GetStaleAsync(long generation, int limit, string? afterId, CancellationToken cancellationToken = default)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
         lock (_gate)
         {
             var stale = _records.Values
                 .Where(r => !r.IsDirty && !r.MissingAfterReset && r.Generation < generation)
+                .Where(r => afterId is null || string.CompareOrdinal(r.Current.Id, afterId) > 0)
                 .OrderBy(static r => r.Current.Id, StringComparer.Ordinal)
                 .Take(limit)
                 .Select(r => CloneRecord(r))

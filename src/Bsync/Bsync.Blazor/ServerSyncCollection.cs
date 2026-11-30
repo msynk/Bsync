@@ -95,7 +95,15 @@ public sealed class ServerSyncCollection<TDocument> : ISyncCollection<TDocument>
         await GetAsync(id, cancellationToken).ConfigureAwait(false) is null ? null : new SyncItemStatus(SyncItemState.Synced);
 
     /// <inheritdoc />
-    public async Task<IReadOnlyList<TDocument>> QueryAsync(SyncQuery<TDocument>? query = null, CancellationToken cancellationToken = default)
+    public async Task<IReadOnlyList<TDocument>> QueryAsync(SyncQuery<TDocument>? query = null, CancellationToken cancellationToken = default) =>
+        (query ?? new SyncQuery<TDocument>()).Apply(await ReadAllAsync(cancellationToken).ConfigureAwait(false));
+
+    /// <inheritdoc />
+    /// <remarks>Reads the scope once (P12), instead of the interface default that queries it again for every page.</remarks>
+    public async Task<int> CountAsync(SyncQuery<TDocument>? query = null, CancellationToken cancellationToken = default) =>
+        (query ?? new SyncQuery<TDocument>()).Count(await ReadAllAsync(cancellationToken).ConfigureAwait(false));
+
+    private async Task<List<TDocument>> ReadAllAsync(CancellationToken cancellationToken)
     {
         var context = await ContextAsync(cancellationToken).ConfigureAwait(false);
         var documents = new List<TDocument>();
@@ -122,7 +130,7 @@ public sealed class ServerSyncCollection<TDocument> : ISyncCollection<TDocument>
             after = page[^1].Document.Id;
         }
 
-        return (query ?? new SyncQuery<TDocument>()).Apply(documents);
+        return documents;
     }
 
     /// <inheritdoc />

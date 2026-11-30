@@ -59,6 +59,17 @@ User-visible changes per release. Pre-1.0: a minor release may break, a patch re
   `key-locked`) instead of failing it for good; an unexpected exception is recorded on its job (`unexpected-error`,
   retried with backoff, failed after five attempts) instead of leaving it `Running` and making `DrainAsync` throw. New
   `BlobTransferManager.ListAsync(state)` and `ResumeCredentialWaitsAsync()` (call it after the host renewed credentials).
+- **Counts and the resnapshot sweep scale (P12):** counting a whole collection (`CountAsync` without `Where` or an
+  index) asks the store (`ILocalStore.CountLiveAsync`: `SELECT COUNT` in SQLite, the `live` index in IndexedDB) instead of
+  reading every document; `ServerSyncCollection.CountAsync` reads the scope once instead of once per page; the
+  resnapshot sweep continues after each batch (`GetStaleAsync(generation, limit, afterId)`) instead of rescanning from
+  the first record, with one final pass from the start. Both store members have default implementations; custom stores
+  should override them.
+- **Cross-tab coordination (E1):** sessions sharing a replica talk over a peer channel
+  (`SyncSessionOptions.OpenPeerChannel`, `ISyncPeerChannel`; `AddBrowserSyncCollection` opens a `BrowserPeerChannel`
+  over BroadcastChannel). Every committed change is announced with its ids, so a follower tab raises `Changed` at once
+  and only for real changes, instead of every `FollowerRefresh` (2 s); a follower's local write asks the lease holder to
+  push now instead of at its next 30 s interval. Handing leadership to a visible tab is not done yet.
 - **Server tracing and latency (O1, endpoint part):** the `Bsync.Server` activity source (`SyncEndpoints.ActivitySourceName`)
   traces every pull, push, pull batch and batch part; `bsync.server.request.duration` records their latency with the
   result, and `bsync.server.hints.subscribers` counts open hint streams. Authority-level measurements (feed-lock wait,

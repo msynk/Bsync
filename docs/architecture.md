@@ -174,8 +174,8 @@ One primitive, `UpdateAsync(updates, checkpoint?)`, applies pure transforms to t
 and optionally the checkpoint, atomically; transforms get copies and may run more than once, which allows optimistic
 implementations. A generic transaction object was rejected (it cannot span .NET/JS awaits in IndexedDB). One engine
 replicates a store at a time; local writes never wait for the network. A record has at most one pending operation:
-unsent edits coalesce, a sent operation is immutable. Stores never alias application objects. In-memory filtering and
-counting costs (P11, P12) are tracked in [implementation plan](implementation-plan.md). **Status:** Accepted; three
+unsent edits coalesce, a sent operation is immutable. Stores never alias application objects. In-memory filtering costs
+(P11) are tracked in [implementation plan](implementation-plan.md). **Status:** Accepted; three
 stores pass `LocalStoreConformance`.
 
 ### ADR-008: Browser storage: IndexedDB baseline
@@ -183,7 +183,8 @@ stores pass `LocalStoreConformance`.
 IndexedDB through a narrow JS bridge: read records with write stamps, run transforms in .NET, then commit in one
 strict-durability transaction that aborts if a stamp changed, and retry. Documents are stored as JSON strings to keep
 64-bit numbers and unknown members exact. A Web Locks lease elects one replicating tab, but correctness relies on the
-stamps. Quota, eviction and private-mode failures are errors, never success. SQLite-WASM on OPFS is deferred until a
+stamps. Tabs exchange hints over a BroadcastChannel (E1): committed change ids, and a follower's request that the
+holder push; a lost hint only delays work to the next tick or interval. Quota, eviction and private-mode failures are errors, never success. SQLite-WASM on OPFS is deferred until a
 benchmark needs it. Not tested: native Safari, mobile browsers, real quota pressure. A cancelled lease request releases a
 late grant (A7); an open abandoned after its blocked timeout is closed, a connection the browser closed is reopened
 transparently, and transaction failures keep their cause (A14). Interop cost (P9, P10), cross-tab messaging (E1) and

@@ -21,6 +21,11 @@ public sealed class SplitStore<T>(ILocalStore<T> writer, ILocalStore<T> reader) 
     public Task<IReadOnlyList<SyncRecord<T>>> GetStaleAsync(long generation, int limit, CancellationToken cancellationToken = default) =>
         reader.GetStaleAsync(generation, limit, cancellationToken);
 
+    public Task<IReadOnlyList<SyncRecord<T>>> GetStaleAsync(long generation, int limit, string? afterId, CancellationToken cancellationToken = default) =>
+        reader.GetStaleAsync(generation, limit, afterId, cancellationToken);
+
+    public Task<int> CountLiveAsync(CancellationToken cancellationToken = default) => reader.CountLiveAsync(cancellationToken);
+
     public Task<IReadOnlyList<SyncRecord<T>>> GetConflictsAsync(int limit, CancellationToken cancellationToken = default) =>
         reader.GetConflictsAsync(limit, cancellationToken);
 

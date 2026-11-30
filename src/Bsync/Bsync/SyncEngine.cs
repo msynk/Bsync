@@ -131,6 +131,10 @@ public sealed class SyncEngine<TDocument>
     public Task<IReadOnlyList<TDocument>> QueryIndexAsync(SyncIndexQuery<TDocument> query, SyncIndexCursor? after, int limit, CancellationToken cancellationToken = default) =>
         _store.QueryIndexAsync(query, after, limit, cancellationToken);
 
+    /// <summary>Counts the live documents without reading them (P12).</summary>
+    public Task<int> CountLiveAsync(CancellationToken cancellationToken = default) =>
+        _store.CountLiveAsync(cancellationToken);
+
     /// <summary>Counts the live documents of an index range (ADR-018).</summary>
     public Task<int> CountIndexAsync(SyncIndexQuery<TDocument> query, CancellationToken cancellationToken = default) =>
         _store.CountIndexAsync(query, cancellationToken);
@@ -826,15 +830,26 @@ public sealed class SyncEngine<TDocument>
         var hidden = 0;
         var purged = 0;
         var generation = cursor.Generation;
+        string? after = null;
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var stale = await _store.GetStaleAsync(generation, _options.PullBatchSize, cancellationToken).ConfigureAwait(false);
+            // P12: each batch continues after the previous one. When the end is reached, one more pass from the start
+            // catches a record that became stale behind the position (a local change acknowledged meanwhile).
+            var stale = await _store.GetStaleAsync(generation, _options.PullBatchSize, after, cancellationToken).ConfigureAwait(false);
             if (stale.Count == 0)
             {
+                if (after is not null)
+                {
+                    after = null;
+                    continue;
+                }
+
                 await CommitAsync(SyncChangeKind.Remote, [], cursor with { Resnapshot = false, PurgeMissing = false }, cancellationToken).ConfigureAwait(false);
                 return (hidden, purged);
             }
+
+            after = stale[^1].Current.Id;
 
             if (cursor.PurgeMissing)
             {

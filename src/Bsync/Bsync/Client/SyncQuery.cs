@@ -31,6 +31,15 @@ public sealed record SyncQuery<TDocument>
     /// <summary>Maximum number of documents returned (1 to <see cref="MaxLimit"/>). Default 100.</summary>
     public int Limit { get; init; } = 100;
 
+    /// <summary>Counts the documents this query matches, ignoring <see cref="Skip"/>, <see cref="Limit"/> and the order.</summary>
+    internal int Count(IEnumerable<TDocument> documents)
+    {
+        ArgumentNullException.ThrowIfNull(documents);
+        Queries.Validate(this);
+        return documents.Count(d => !d.Deleted && (Where?.Invoke(d) ?? true)
+            && (Index is not { } index || index.Contains(Storage.LocalStoreIndexing.CursorOf(index, d).Key)));
+    }
+
     /// <summary>
     /// Evaluates the query in memory: drops deleted documents, keeps those matching <see cref="Where"/>, sorts by
     /// <see cref="Order"/> and returns at most <see cref="Limit"/>. For <see cref="ISyncCollection{TDocument}"/>

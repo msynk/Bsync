@@ -92,6 +92,10 @@ public static class IndexedDbSyncServiceCollectionExtensions
                     AcquireLease = async (account, cancellationToken) =>
                         await IndexedDbReplicaLease.TryAcquireAsync(js, $"bsync-{account}-{collection}", cancellationToken).ConfigureAwait(false),
 
+                    // Tabs sharing the replica announce their changes and ask the lease holder to push (E1).
+                    OpenPeerChannel = async (account, cancellationToken) =>
+                        await BrowserPeerChannel.OpenAsync(js, $"bsync-{account}-{collection}", cancellationToken).ConfigureAwait(false),
+
                     // Sync when the network returns or the tab is shown again, and on server hints when offered.
                     AttachLifecycle = async (session, _, cancellationToken) =>
                         await BrowserLifecycleWatcher.StartAsync(js, session.RequestSync, cancellationToken).ConfigureAwait(false),

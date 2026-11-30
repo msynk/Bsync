@@ -426,6 +426,49 @@ public static partial class Harness
         return string.Join(" ;; ", steps);
     }
 
+    private static Bsync.Blazor.IndexedDb.BrowserPeerChannel? _peers;
+    private static readonly System.Collections.Concurrent.ConcurrentQueue<string> PeerInbox = new();
+
+    /// <summary>E1: joins the peer channel <paramref name="name"/> and records what it receives.</summary>
+    [JSInvokable(nameof(PeerOpen))]
+    public static async Task<string> PeerOpen(string name)
+    {
+        _peers = await Bsync.Blazor.IndexedDb.BrowserPeerChannel.OpenAsync(_js, name);
+        if (_peers is null)
+        {
+            return "unsupported";
+        }
+
+        _peers.Received += message => PeerInbox.Enqueue($"{message.Signal}:{string.Join(",", message.Ids)}");
+        return "open";
+    }
+
+    /// <summary>E1: posts one message to the other tabs.</summary>
+    [JSInvokable(nameof(PeerPost))]
+    public static string PeerPost(int signal, string ids)
+    {
+        _peers!.Post(new((Bsync.Client.SyncPeerSignal)signal, ids.Length == 0 ? [] : ids.Split(',')));
+        return "posted";
+    }
+
+    /// <summary>E1: waits up to <paramref name="milliseconds"/> for a message and returns everything received so far.</summary>
+    [JSInvokable(nameof(PeerReceived))]
+    public static async Task<string> PeerReceived(int milliseconds)
+    {
+        for (var waited = 0; PeerInbox.IsEmpty && waited < milliseconds; waited += 20)
+        {
+            await Task.Delay(20);
+        }
+
+        var received = new List<string>();
+        while (PeerInbox.TryDequeue(out var message))
+        {
+            received.Add(message);
+        }
+
+        return string.Join(";", received);
+    }
+
     /// <summary>B6: abandoned import staging is marked by one pass and removed by a later one; live staging and partials stay.</summary>
     [JSInvokable(nameof(CollectStagingChecks))]
     public static async Task<string> CollectStagingChecks(string name)

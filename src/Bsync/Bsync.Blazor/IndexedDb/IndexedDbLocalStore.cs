@@ -226,12 +226,20 @@ public sealed partial class IndexedDbLocalStore<TDocument> : ILocalStore<TDocume
         Call(() => _module.InvokeAsync<int>("countDirty", cancellationToken, _handle, _collection).AsTask());
 
     /// <inheritdoc />
-    public async Task<IReadOnlyList<SyncRecord<TDocument>>> GetStaleAsync(long generation, int limit, CancellationToken cancellationToken = default)
+    public Task<IReadOnlyList<SyncRecord<TDocument>>> GetStaleAsync(long generation, int limit, CancellationToken cancellationToken = default) =>
+        GetStaleAsync(generation, limit, null, cancellationToken);
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<SyncRecord<TDocument>>> GetStaleAsync(long generation, int limit, string? afterId, CancellationToken cancellationToken = default)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
-        var json = await Call(() => _module.InvokeAsync<string>("stale", cancellationToken, _handle, _collection, generation.ToString(CultureInfo.InvariantCulture), limit)).ConfigureAwait(false);
+        var json = await Call(() => _module.InvokeAsync<string>("stale", cancellationToken, _handle, _collection, generation.ToString(CultureInfo.InvariantCulture), limit, afterId)).ConfigureAwait(false);
         return ToRecords(json);
     }
+
+    /// <inheritdoc />
+    public Task<int> CountLiveAsync(CancellationToken cancellationToken = default) =>
+        Call(() => _module.InvokeAsync<int>("countLive", cancellationToken, _handle, _collection).AsTask());
 
     /// <inheritdoc />
     public async Task<IReadOnlyList<SyncRecord<TDocument>>> GetConflictsAsync(int limit, CancellationToken cancellationToken = default)

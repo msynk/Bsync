@@ -52,7 +52,18 @@ public sealed class InterceptingStore<T>(ILocalStore<T> inner) : ILocalStore<T>
     public Task<ReplicaCursor> GetCursorAsync(CancellationToken cancellationToken = default) => Inner.GetCursorAsync(cancellationToken);
 
     public Task<IReadOnlyList<SyncRecord<T>>> GetStaleAsync(long generation, int limit, CancellationToken cancellationToken = default) =>
-        Inner.GetStaleAsync(generation, limit, cancellationToken);
+        GetStaleAsync(generation, limit, null, cancellationToken);
+
+    /// <summary>The continuation id of every stale page the engine asked for, in order.</summary>
+    public List<string?> StaleRequests { get; } = [];
+
+    public Task<IReadOnlyList<SyncRecord<T>>> GetStaleAsync(long generation, int limit, string? afterId, CancellationToken cancellationToken = default)
+    {
+        StaleRequests.Add(afterId);
+        return Inner.GetStaleAsync(generation, limit, afterId, cancellationToken);
+    }
+
+    public Task<int> CountLiveAsync(CancellationToken cancellationToken = default) => Inner.CountLiveAsync(cancellationToken);
 
     public Task<IReadOnlyList<SyncRecord<T>>> GetConflictsAsync(int limit, CancellationToken cancellationToken = default) =>
         Inner.GetConflictsAsync(limit, cancellationToken);

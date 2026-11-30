@@ -420,6 +420,13 @@ unlocked. An encrypted IndexedDB store refuses plain values (A8); pass the key w
 an interrupted rotation resumes when called again). Closed-tab sync
 is unsupported (E5).
 
+**Several tabs:** one tab holds the replication lease (Web Locks); the others are followers that read and write the same
+replica. Tabs announce committed changes to each other over a BroadcastChannel, so a follower's views refresh as soon
+as another tab changes data, and `NotifyLocalWriteAsync` in a follower makes the lease holder push at once. A lost
+message only delays the refresh to the follower's next lease attempt (`FollowerRefresh`) or the push to the holder's
+next interval. Other hosts can pass their own `ISyncPeerChannel` through `SyncSessionOptions.OpenPeerChannel`. The lease
+stays with the tab that took it, even while that tab is hidden and throttled.
+
 #### Account maintenance
 
 `AccountMaintenance` runs short, exclusive windows after foreground and background scopes are closed, yielding to
@@ -920,6 +927,9 @@ Apart from the fail-closed endpoints below, the public APIs add to 0.5.0. Everyt
   callers now get `401 unauthorized` on every route even without `.RequireAuthorization()`; set `AllowAnonymous = true`
   for public data, demos and tests.
 
+- **Custom `ILocalStore` implementations** get two members with default implementations: `CountLiveAsync` (pages
+  through the documents) and `GetStaleAsync(generation, limit, afterId)` (reads every stale record). Override both with
+  a database count and a keyset continuation; the shared conformance cases now check them.
 - **SQL Server workflow classes** moved from the Tasks sample into `Bsync.Server.SqlServer.Workflows`. Update the
   namespace and give each receiver a stable `Identity`.
 - **Browser blob database 1/2 → 3** (builds a capacity ledger first). Older modules refuse it, so close older tabs
@@ -1046,7 +1056,7 @@ unindexed ordered page misses at 50,000 documents (and at 10,000 with SQLite). N
 | Hint fan-out wakes every client of a tenant on every commit; the 10,000 SSE clients target is not yet measured | P3 |
 | PostgreSQL serializes each document about six times per operation | P6 |
 | IndexedDB and browsers have no measurements; interop encodes documents three times | P9, P10 |
-| Unusable index keys fall back to loading the whole collection; `CountAsync` deserializes everything | P11, P12 |
+| Unusable index keys fall back to loading the whole collection; a filtered `CountAsync` without an index reads every document | P11 |
 | SQLite allocates 47 KB per pushed document, against 14.5 KB in memory | P13 |
 | Blazor Server reads the whole scope for each query and commit | P15 |
 | v1 encrypted appends rewrite the whole partial (quadratic for large objects; use chunked v2) | ADR-025 |

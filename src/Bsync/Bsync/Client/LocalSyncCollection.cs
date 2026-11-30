@@ -104,6 +104,12 @@ public sealed class LocalSyncCollection<TDocument> : ISyncCollection<TDocument>
             return await engine.CountIndexAsync(index, cancellationToken).ConfigureAwait(false);
         }
 
+        if (query is { Index: null, Where: null })
+        {
+            // The order does not change a count: the store counts without reading any document (P12).
+            return await engine.CountLiveAsync(cancellationToken).ConfigureAwait(false);
+        }
+
         if (query.Order is not null)
         {
             var documents = await engine.QueryAsync(cancellationToken: cancellationToken).ConfigureAwait(false);

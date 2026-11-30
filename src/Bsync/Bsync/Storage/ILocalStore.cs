@@ -58,6 +58,27 @@ public interface ILocalStore<TDocument>
     Task<int> CountDirtyAsync(CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// Counts the live, visible documents (the ones <see cref="QueryPageAsync"/> returns without deleted ones) without
+    /// reading them (P12). The built-in stores count in the database; this default pages through the documents.
+    /// </summary>
+    async Task<int> CountLiveAsync(CancellationToken cancellationToken = default)
+    {
+        var count = 0;
+        string? after = null;
+        while (true)
+        {
+            var page = await QueryPageAsync(after, 1000, includeDeleted: false, cancellationToken).ConfigureAwait(false);
+            count += page.Count;
+            if (page.Count < 1000)
+            {
+                return count;
+            }
+
+            after = page[^1].Id;
+        }
+    }
+
+    /// <summary>
     /// Sets the clock high-water mark to <paramref name="value"/>, also lower than now (ADR-017 part 2). Only the engine
     /// calls it, after re-stamping writes the server rejected with <c>clock-skew</c>; <paramref name="value"/> covers every
     /// timestamp still stored. Stores that cannot do it throw <see cref="NotSupportedException"/> (the default); the engine
@@ -109,6 +130,28 @@ public interface ILocalStore<TDocument>
         long generation,
         int limit,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Like <see cref="GetStaleAsync(long, int, CancellationToken)"/>, continuing after the record with id
+    /// <paramref name="afterId"/> (ordinal), so a sweep over a large replica reads each record once instead of restarting
+    /// from the first id for every batch (P12). The built-in stores read from <paramref name="afterId"/> on; this default
+    /// reads every stale record and skips to it, which is correct but slower. Override it in a custom store.
+    /// </summary>
+    async Task<IReadOnlyList<SyncRecord<TDocument>>> GetStaleAsync(
+        long generation,
+        int limit,
+        string? afterId,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
+        if (afterId is null)
+        {
+            return await GetStaleAsync(generation, limit, cancellationToken).ConfigureAwait(false);
+        }
+
+        var all = await GetStaleAsync(generation, int.MaxValue, cancellationToken).ConfigureAwait(false);
+        return [.. all.Where(r => string.CompareOrdinal(r.Current.Id, afterId) > 0).Take(limit)];
+    }
 
     /// <summary>Returns up to <paramref name="limit"/> records with an unresolved <see cref="SyncRecord{TDocument}.Conflict"/>, in id order.</summary>
     Task<IReadOnlyList<SyncRecord<TDocument>>> GetConflictsAsync(int limit, CancellationToken cancellationToken = default);
