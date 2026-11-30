@@ -59,6 +59,15 @@ User-visible changes per release. Pre-1.0: a minor release may break, a patch re
   `key-locked`) instead of failing it for good; an unexpected exception is recorded on its job (`unexpected-error`,
   retried with backoff, failed after five attempts) instead of leaving it `Running` and making `DrainAsync` throw. New
   `BlobTransferManager.ListAsync(state)` and `ResumeCredentialWaitsAsync()` (call it after the host renewed credentials).
+- **Unusable index keys recover (P11):** a store that declares an index rebuilds keys a writer with another index set
+  left unusable when the index is next queried (`ILocalStore.PrepareIndexAsync`; at most once a minute, so two writers
+  with different sets do not rebuild in turn), and an index walk that still has no usable keys evaluates the collection
+  once instead of once per page. SQLite already checked the stored set inside each write transaction.
+- **Blazor Server collections read less (P15):** `ServerSyncCollection` reads a default-order query page by page and
+  stops once it has the requested documents, and counts stream through the scope without keeping it (no 10,000-document
+  limit any more). A burst of commits raises one change notification per collection, after `ChangeNotificationDelay`
+  (default 50 ms) and off the committing thread; notifications used to be synchronous. Custom orders and index ranges
+  still sort the whole scope.
 - **In-memory authorities are documented as non-production (P8):** `InMemorySyncServer` and `ScopedAuthority` keep
   everything in memory and sort whole collections under one lock; the production checklist now says to use a database
   authority.

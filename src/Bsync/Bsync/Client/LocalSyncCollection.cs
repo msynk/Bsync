@@ -101,6 +101,7 @@ public sealed class LocalSyncCollection<TDocument> : ISyncCollection<TDocument>
         Queries.Validate(query);
         if (query is { Index: { } index, Where: null })
         {
+            _ = await engine.PrepareIndexAsync(index.Index, cancellationToken).ConfigureAwait(false);
             return await engine.CountIndexAsync(index, cancellationToken).ConfigureAwait(false);
         }
 
@@ -129,6 +130,22 @@ public sealed class LocalSyncCollection<TDocument> : ISyncCollection<TDocument>
     /// <summary>The matching documents in store order (id, or the query's index), read page by page.</summary>
     private static async IAsyncEnumerable<TDocument> WalkAsync(SyncEngine<TDocument> engine, SyncQuery<TDocument> query, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
     {
+        if (query.Index is { } indexQuery && !await engine.PrepareIndexAsync(indexQuery.Index, cancellationToken).ConfigureAwait(false))
+        {
+            // P11: without usable stored keys every page would evaluate the whole collection; evaluate it once instead.
+            var all = await engine.QueryIndexAsync(indexQuery, null, int.MaxValue, cancellationToken).ConfigureAwait(false);
+            Queries.Materialized(all.Count, "index-fallback");
+            foreach (var document in all)
+            {
+                if (query.Where?.Invoke(document) ?? true)
+                {
+                    yield return document;
+                }
+            }
+
+            yield break;
+        }
+
         string? afterId = null;
         Storage.SyncIndexCursor? afterEntry = null;
         while (true)

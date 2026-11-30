@@ -64,6 +64,7 @@ sealed class Bsync.Blazor.IndexedDb.IndexedDbLocalStore<TDocument> : Bsync.Stora
   System.Threading.Tasks.Task<Bsync.Storage.ReplicaIdentity> BeginNewIncarnationAsync(System.Threading.CancellationToken cancellationToken = default)
   System.Threading.Tasks.Task<Bsync.Storage.ReplicaIdentity> GetReplicaIdentityAsync(System.Threading.CancellationToken cancellationToken = default)
   System.Threading.Tasks.Task<Bsync.Storage.SyncRecord<TDocument>> GetAsync(System.String id, System.Threading.CancellationToken cancellationToken = default)
+  System.Threading.Tasks.Task<System.Boolean> PrepareIndexAsync(Bsync.Storage.SyncIndex<TDocument> index, System.Threading.CancellationToken cancellationToken = default)
   System.Threading.Tasks.Task<System.Boolean> RequestPersistenceAsync(System.Threading.CancellationToken cancellationToken = default)
   System.Threading.Tasks.Task<System.Collections.Generic.IReadOnlyList<Bsync.Storage.RecordUpdateResult<TDocument>>> UpdateAsync(System.Collections.Generic.IReadOnlyList<Bsync.Storage.RecordUpdate<TDocument>> updates, Bsync.Storage.ReplicaCursor? cursor = null, System.Threading.CancellationToken cancellationToken = default)
   System.Threading.Tasks.Task<System.Collections.Generic.IReadOnlyList<Bsync.Storage.SyncRecord<TDocument>>> GetConflictsAsync(System.Int32 limit, System.Threading.CancellationToken cancellationToken = default)
@@ -124,6 +125,7 @@ sealed class Bsync.Blazor.ServerSyncCollection<TDocument> : Bsync.Client.ISyncCo
   System.Threading.Tasks.Task<System.Collections.Generic.IReadOnlyList<TDocument>> QueryAsync(Bsync.Client.SyncQuery<TDocument> query = null, System.Threading.CancellationToken cancellationToken = default)
   System.Threading.Tasks.Task<System.Int32> CountAsync(Bsync.Client.SyncQuery<TDocument> query = null, System.Threading.CancellationToken cancellationToken = default)
   System.Threading.Tasks.Task<TDocument> GetAsync(System.String id, System.Threading.CancellationToken cancellationToken = default)
+  System.TimeSpan ChangeNotificationDelay { get; init; }
   System.Void Dispose()
   const System.Int32 ScanLimit = 10000
   ctor(Bsync.Server.ISyncAuthority<TDocument> authority, System.Func<System.Threading.CancellationToken, System.Threading.Tasks.Task<Bsync.Server.SyncCallContext>> context, Bsync.Clocks.HybridLogicalClock clock, System.Func<TDocument, TDocument> cloner)

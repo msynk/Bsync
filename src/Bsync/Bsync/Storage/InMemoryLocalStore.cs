@@ -304,6 +304,16 @@ public sealed class InMemoryLocalStore<TDocument> : ILocalStore<TDocument>
     }
 
     /// <inheritdoc />
+    public Task<bool> PrepareIndexAsync(SyncIndex<TDocument> index, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(index);
+        lock (_gate)
+        {
+            return Task.FromResult(_indexes.TryGetValue(index.Name, out var kept) && kept.Index.Version == index.Version);
+        }
+    }
+
+    /// <inheritdoc />
     public Task<int> CountIndexAsync(SyncIndexQuery<TDocument> query, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(query);

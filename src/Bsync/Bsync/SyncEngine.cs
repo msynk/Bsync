@@ -131,6 +131,10 @@ public sealed class SyncEngine<TDocument>
     public Task<IReadOnlyList<TDocument>> QueryIndexAsync(SyncIndexQuery<TDocument> query, SyncIndexCursor? after, int limit, CancellationToken cancellationToken = default) =>
         _store.QueryIndexAsync(query, after, limit, cancellationToken);
 
+    /// <summary>Whether index queries read stored keys, rebuilding unusable keys first when allowed (P11).</summary>
+    public Task<bool> PrepareIndexAsync(SyncIndex<TDocument> index, CancellationToken cancellationToken = default) =>
+        _store.PrepareIndexAsync(index, cancellationToken);
+
     /// <summary>Counts the live documents without reading them (P12).</summary>
     public Task<int> CountLiveAsync(CancellationToken cancellationToken = default) =>
         _store.CountLiveAsync(cancellationToken);

@@ -531,6 +531,41 @@ public sealed class SqliteLocalStore<TDocument> : ILocalStore<TDocument>
     private bool Maintains(SyncIndex<TDocument> index) =>
         _indexes.Any(i => i.Name == index.Name && i.Version == index.Version);
 
+    // Environment.TickCount64 of the last rebuild started by PrepareIndexAsync (P11); long.MinValue for none.
+    private long _lastRebuild = long.MinValue;
+
+    /// <inheritdoc />
+    public async Task<bool> PrepareIndexAsync(SyncIndex<TDocument> index, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(index);
+        if (!Maintains(index))
+        {
+            return false;
+        }
+
+        if (await KeysUsableAsync(cancellationToken).ConfigureAwait(false))
+        {
+            return true;
+        }
+
+        var now = Environment.TickCount64;
+        var last = Interlocked.Read(ref _lastRebuild);
+        if ((last != long.MinValue && now - last < 60_000) || Interlocked.CompareExchange(ref _lastRebuild, now, last) != last)
+        {
+            return false;
+        }
+
+        await RebuildIndexesAsync(cancellationToken).ConfigureAwait(false);
+        return await KeysUsableAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<bool> KeysUsableAsync(CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var transaction = connection.BeginTransaction(deferred: true);
+        return await IndexesUsableAsync(connection, transaction, invalidate: false, cancellationToken).ConfigureAwait(false);
+    }
+
     /// <summary>
     /// Whether the stored index rows were built for exactly this store's indexes. A writer with a different set
     /// (<paramref name="invalidate"/>) marks them unusable, since it cannot keep rows of indexes it does not know.

@@ -86,8 +86,16 @@ public sealed class InterceptingStore<T>(ILocalStore<T> inner) : ILocalStore<T>
 
     public Task<SyncIssueCounts> CountIssuesAsync(CancellationToken cancellationToken = default) => Inner.CountIssuesAsync(cancellationToken);
 
-    public Task<IReadOnlyList<T>> QueryIndexAsync(SyncIndexQuery<T> query, SyncIndexCursor? after, int limit, CancellationToken cancellationToken = default) =>
-        Inner.QueryIndexAsync(query, after, limit, cancellationToken);
+    /// <summary>How many index pages were asked for.</summary>
+    public int IndexQueries { get; private set; }
+
+    public Task<IReadOnlyList<T>> QueryIndexAsync(SyncIndexQuery<T> query, SyncIndexCursor? after, int limit, CancellationToken cancellationToken = default)
+    {
+        IndexQueries++;
+        return Inner.QueryIndexAsync(query, after, limit, cancellationToken);
+    }
+
+    public Task<bool> PrepareIndexAsync(SyncIndex<T> index, CancellationToken cancellationToken = default) => Inner.PrepareIndexAsync(index, cancellationToken);
 
     public Task<int> CountIndexAsync(SyncIndexQuery<T> query, CancellationToken cancellationToken = default) => Inner.CountIndexAsync(query, cancellationToken);
 }

@@ -174,8 +174,9 @@ One primitive, `UpdateAsync(updates, checkpoint?)`, applies pure transforms to t
 and optionally the checkpoint, atomically; transforms get copies and may run more than once, which allows optimistic
 implementations. A generic transaction object was rejected (it cannot span .NET/JS awaits in IndexedDB). One engine
 replicates a store at a time; local writes never wait for the network. A record has at most one pending operation:
-unsent edits coalesce, a sent operation is immutable. Stores never alias application objects. In-memory filtering costs
-(P11) are tracked in [implementation plan](implementation-plan.md). **Status:** Accepted; three
+unsent edits coalesce, a sent operation is immutable. Stores never alias application objects. A store rebuilds index keys another
+writer left unusable when the index is next queried (at most once a minute), and a walk without usable keys evaluates
+the collection once (P11). **Status:** Accepted; three
 stores pass `LocalStoreConformance`.
 
 ### ADR-008: Browser storage: IndexedDB baseline
@@ -437,8 +438,9 @@ processes under exclusive ownership first. **Status:** Experimental.
 
 One facade, `ISyncCollection<T>`, over `LocalSyncCollection` or `ServerSyncCollection`; explicit DI recipes per profile,
 no runtime guessing. Prerendered state is never imported into a replica, so it cannot overwrite unsynced edits. The
-session owns its background work; account switch is a barrier. Server collection scans (P15), builders, live queries and
-components (D2, D3, D5, D6) are tracked in [implementation plan](implementation-plan.md). **Status:** Accepted; every
+session owns its background work; account switch is a barrier. `ServerSyncCollection` reads default-order queries page
+by page, streams counts, sorts at most 10,000 documents for a custom order or an index range, and coalesces commit
+notifications (P15). Builders, live queries and components (D2, D3, D5, D6) are tracked in [implementation plan](implementation-plan.md). **Status:** Accepted; every
 profile has a tested sample.
 
 ### ADR-030: Execution stop diagnostics and bounded verification

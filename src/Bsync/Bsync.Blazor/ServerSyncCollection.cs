@@ -19,8 +19,15 @@ namespace Bsync.Blazor;
 /// picks up the new version.
 /// </para>
 /// <para>
-/// Queries scan the authority's list in pages up to <see cref="ScanLimit"/> documents and throw
-/// <see cref="NotSupportedException"/> beyond it, rather than returning a silently truncated result.
+/// A query in the default order (by id, no <see cref="SyncQuery{TDocument}.Order"/> or index) reads the authority's
+/// list page by page and stops once it has the requested documents, and counts stream through the pages without keeping
+/// them (P15). A query with its own order or an index range must sort the whole scope: it reads up to
+/// <see cref="ScanLimit"/> documents and throws <see cref="NotSupportedException"/> beyond it, rather than returning a
+/// silently truncated result.
+/// </para>
+/// <para>
+/// Change notifications are coalesced: a burst of commits in the caller's scope raises one notification, after
+/// <see cref="ChangeNotificationDelay"/>, off the committing thread.
 /// </para>
 /// </remarks>
 /// <typeparam name="TDocument">The synchronized entity type.</typeparam>
@@ -39,6 +46,17 @@ public sealed class ServerSyncCollection<TDocument> : ISyncCollection<TDocument>
     private readonly ConcurrentDictionary<string, long> _versions = new(StringComparer.Ordinal);
     private readonly List<Action> _subscribers = [];
     private string? _scope;
+    private int _notificationPending;
+
+    /// <summary>
+    /// How long a commit's notification waits so later commits in the same burst share it (P15). Default 50 ms. With
+    /// <see cref="TimeSpan.Zero"/> each burst is still delivered off the committing thread.
+    /// </summary>
+    public TimeSpan ChangeNotificationDelay
+    {
+        get;
+        init => field = value >= TimeSpan.Zero ? value : throw new ArgumentOutOfRangeException(nameof(value));
+    } = TimeSpan.FromMilliseconds(50);
 
     /// <summary>Creates the collection.</summary>
     /// <param name="authority">The authority; it must also implement <see cref="ISyncDocumentReader{TDocument}"/>.</param>
@@ -95,13 +113,81 @@ public sealed class ServerSyncCollection<TDocument> : ISyncCollection<TDocument>
         await GetAsync(id, cancellationToken).ConfigureAwait(false) is null ? null : new SyncItemStatus(SyncItemState.Synced);
 
     /// <inheritdoc />
-    public async Task<IReadOnlyList<TDocument>> QueryAsync(SyncQuery<TDocument>? query = null, CancellationToken cancellationToken = default) =>
-        (query ?? new SyncQuery<TDocument>()).Apply(await ReadAllAsync(cancellationToken).ConfigureAwait(false));
+    public async Task<IReadOnlyList<TDocument>> QueryAsync(SyncQuery<TDocument>? query = null, CancellationToken cancellationToken = default)
+    {
+        query ??= new SyncQuery<TDocument>();
+        if (query is not { Order: null, Index: null })
+        {
+            return query.Apply(await ReadAllAsync(cancellationToken).ConfigureAwait(false));
+        }
+
+        // P15: id order is the authority's list order, so read pages only until the requested documents are found.
+        Queries.Validate(query);
+        var matches = new List<TDocument>(Math.Min(query.Limit, 500));
+        var skipped = 0;
+        await foreach (var document in WalkAsync(cancellationToken).ConfigureAwait(false))
+        {
+            if (!query.Matches(document))
+            {
+                continue;
+            }
+
+            if (skipped < query.Skip)
+            {
+                skipped++;
+                continue;
+            }
+
+            matches.Add(document);
+            if (matches.Count == query.Limit)
+            {
+                break;
+            }
+        }
+
+        return matches;
+    }
 
     /// <inheritdoc />
-    /// <remarks>Reads the scope once (P12), instead of the interface default that queries it again for every page.</remarks>
-    public async Task<int> CountAsync(SyncQuery<TDocument>? query = null, CancellationToken cancellationToken = default) =>
-        (query ?? new SyncQuery<TDocument>()).Count(await ReadAllAsync(cancellationToken).ConfigureAwait(false));
+    /// <remarks>Streams through the scope once without keeping it (P12, P15), so it has no <see cref="ScanLimit"/>.</remarks>
+    public async Task<int> CountAsync(SyncQuery<TDocument>? query = null, CancellationToken cancellationToken = default)
+    {
+        query ??= new SyncQuery<TDocument>();
+        Queries.Validate(query);
+        var count = 0;
+        await foreach (var document in WalkAsync(cancellationToken).ConfigureAwait(false))
+        {
+            if (query.Matches(document))
+            {
+                count++;
+            }
+        }
+
+        return count;
+    }
+
+    /// <summary>The scope's documents in id order, read from the authority one page at a time.</summary>
+    private async IAsyncEnumerable<TDocument> WalkAsync([System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        var context = await ContextAsync(cancellationToken).ConfigureAwait(false);
+        string? after = null;
+        while (true)
+        {
+            var page = await _reader.ListAsync(context, 500, after, cancellationToken).ConfigureAwait(false);
+            foreach (var stored in page)
+            {
+                _versions[stored.Document.Id] = stored.Version;
+                yield return stored.Document;
+            }
+
+            if (page.Count == 0)
+            {
+                yield break;
+            }
+
+            after = page[^1].Document.Id;
+        }
+    }
 
     private async Task<List<TDocument>> ReadAllAsync(CancellationToken cancellationToken)
     {
@@ -308,6 +394,26 @@ public sealed class ServerSyncCollection<TDocument> : ISyncCollection<TDocument>
             return;
         }
 
+        // P15: one notification per burst, delivered off the committing thread (which serves another user's write).
+        if (Interlocked.Exchange(ref _notificationPending, 1) == 0)
+        {
+            _ = NotifyAsync();
+        }
+    }
+
+    private async Task NotifyAsync()
+    {
+        if (ChangeNotificationDelay > TimeSpan.Zero)
+        {
+            await Task.Delay(ChangeNotificationDelay).ConfigureAwait(false);
+        }
+        else
+        {
+            await Task.Yield();
+        }
+
+        // Cleared before notifying: a commit from now on schedules another notification, so none is lost.
+        Volatile.Write(ref _notificationPending, 0);
         Action[] subscribers;
         lock (_subscribers)
         {

@@ -192,6 +192,15 @@ public interface ILocalStore<TDocument>
     Task<IReadOnlyList<TDocument>> QueryIndexAsync(SyncIndexQuery<TDocument> query, SyncIndexCursor? after, int limit, CancellationToken cancellationToken = default) =>
         LocalStoreIndexing.QueryAsync(this, query, after, limit, cancellationToken);
 
+    /// <summary>
+    /// Whether <see cref="QueryIndexAsync"/> reads stored keys for <paramref name="index"/> rather than evaluating the
+    /// collection in memory (P11). A store that declares the index rebuilds unusable keys first (left by a writer with
+    /// another index set), at most once a minute so two writers with different sets do not rebuild in turn. The default
+    /// (no stored keys) is <see langword="false"/>; callers then evaluate the collection once instead of once per page.
+    /// </summary>
+    Task<bool> PrepareIndexAsync(SyncIndex<TDocument> index, CancellationToken cancellationToken = default) =>
+        Task.FromResult(false);
+
     /// <summary>Counts the live, visible documents within <paramref name="query"/>'s range (ADR-018).</summary>
     Task<int> CountIndexAsync(SyncIndexQuery<TDocument> query, CancellationToken cancellationToken = default) =>
         LocalStoreIndexing.CountAsync(this, query, cancellationToken);

@@ -341,6 +341,34 @@ public sealed partial class IndexedDbLocalStore<TDocument> : ILocalStore<TDocume
 
     private bool Maintains(SyncIndex<TDocument> index) => _indexes.Any(i => i.Name == index.Name && i.Version == index.Version);
 
+    // Environment.TickCount64 of the last rebuild started by PrepareIndexAsync (P11); long.MinValue for none.
+    private long _lastRebuild = long.MinValue;
+
+    /// <inheritdoc />
+    public async Task<bool> PrepareIndexAsync(SyncIndex<TDocument> index, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(index);
+        if (!Maintains(index))
+        {
+            return false;
+        }
+
+        if (await IndexStateAsync().ConfigureAwait(false) == _indexSignature)
+        {
+            return true;
+        }
+
+        var now = Environment.TickCount64;
+        var last = Interlocked.Read(ref _lastRebuild);
+        if ((last != long.MinValue && now - last < 60_000) || Interlocked.CompareExchange(ref _lastRebuild, now, last) != last)
+        {
+            return false;
+        }
+
+        await RebuildIndexesAsync(cancellationToken).ConfigureAwait(false);
+        return await IndexStateAsync().ConfigureAwait(false) == _indexSignature;
+    }
+
     /// <summary>Builds the keys of existing records when the declared set differs from the one they were built for.</summary>
     private async Task RebuildIndexesAsync(CancellationToken cancellationToken)
     {

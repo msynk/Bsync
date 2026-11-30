@@ -929,9 +929,13 @@ Apart from the fail-closed endpoints below, the public APIs add to 0.5.0. Everyt
   callers now get `401 unauthorized` on every route even without `.RequireAuthorization()`; set `AllowAnonymous = true`
   for public data, demos and tests.
 
-- **Custom `ILocalStore` implementations** get two members with default implementations: `CountLiveAsync` (pages
-  through the documents) and `GetStaleAsync(generation, limit, afterId)` (reads every stale record). Override both with
-  a database count and a keyset continuation; the shared conformance cases now check them.
+- **`ServerSyncCollection` notifications are asynchronous** (P15): a subscriber is called once per burst of commits,
+  about 50 ms later (`ChangeNotificationDelay`), on a thread-pool thread, not inside the committing call. Components
+  already dispatch with `InvokeAsync`; code that read a counter right after a write must wait for it.
+- **Custom `ILocalStore` implementations** get three members with default implementations: `CountLiveAsync` (pages
+  through the documents), `GetStaleAsync(generation, limit, afterId)` (reads every stale record) and
+  `PrepareIndexAsync` (false: no stored index keys). Override them with a database count, a keyset continuation and,
+  for a store with index keys, a check (and rebuild) of those keys; the shared conformance cases check the first two.
 - **SQL Server workflow classes** moved from the Tasks sample into `Bsync.Server.SqlServer.Workflows`. Update the
   namespace and give each receiver a stable `Identity`.
 - **Browser blob database 1/2 → 3** (builds a capacity ledger first). Older modules refuse it, so close older tabs
@@ -1058,8 +1062,8 @@ unindexed ordered page misses at 50,000 documents (and at 10,000 with SQLite). N
 | Hint fan-out wakes every client of a tenant on every commit; the 10,000 SSE clients target is not yet measured | P3 |
 | PostgreSQL serializes each document about six times per operation | P6 |
 | IndexedDB and browsers have no measurements; interop encodes documents three times | P9, P10 |
-| Unusable index keys fall back to loading the whole collection; a filtered `CountAsync` without an index reads every document | P11 |
+| A filtered `CountAsync` without an index reads every document; while two writers with different index sets alternate, index queries evaluate the collection in memory | P11 |
 | SQLite allocates 47 KB per pushed document, against 14.5 KB in memory | P13 |
-| Blazor Server reads the whole scope for each query and commit | P15 |
+| Blazor Server sorts the whole scope (up to 10,000 documents) for a custom order or an index range | P15 |
 | v1 encrypted appends rewrite the whole partial (quadratic for large objects; use chunked v2) | ADR-025 |
 | No phone, tablet or network-latency measurements; per-target budgets, peak memory, write amplification and cancellation latency are not measured | R8, E6 |

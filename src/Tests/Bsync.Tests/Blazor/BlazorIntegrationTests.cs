@@ -935,17 +935,21 @@ public sealed class BlazorIntegrationTests
         using var otherSubscription = otherScope.Subscribe(() => otherHints++);
 
         await writer.SaveAsync(new Note { Id = "n1" });
+        await WaitUntil(() => Volatile.Read(ref hints) == 1, "a hint"); // coalesced, off the committing thread (P15)
+        await Task.Delay(200);
         Assert.Equal(1, hints);
         Assert.Equal(0, otherHints);
         Assert.True(reader.Capabilities.LiveUpdates);
 
         subscription.Dispose();
         await writer.SaveAsync(new Note { Id = "n2" });
+        await Task.Delay(200);
         Assert.Equal(1, hints);
 
         reader.Subscribe(() => hints++);
         reader.Dispose();
         await writer.SaveAsync(new Note { Id = "n3" });
+        await Task.Delay(200);
         Assert.Equal(1, hints);
         Assert.Equal(0, reader.SubscriberCount);
     }

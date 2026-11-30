@@ -36,9 +36,12 @@ public sealed record SyncQuery<TDocument>
     {
         ArgumentNullException.ThrowIfNull(documents);
         Queries.Validate(this);
-        return documents.Count(d => !d.Deleted && (Where?.Invoke(d) ?? true)
-            && (Index is not { } index || index.Contains(Storage.LocalStoreIndexing.CursorOf(index, d).Key)));
+        return documents.Count(Matches);
     }
+
+    /// <summary>Whether this query selects <paramref name="document"/> (ignoring paging and order).</summary>
+    internal bool Matches(TDocument document) => !document.Deleted && (Where?.Invoke(document) ?? true)
+        && (Index is not { } index || index.Contains(Storage.LocalStoreIndexing.CursorOf(index, document).Key));
 
     /// <summary>
     /// Evaluates the query in memory: drops deleted documents, keeps those matching <see cref="Where"/>, sorts by
