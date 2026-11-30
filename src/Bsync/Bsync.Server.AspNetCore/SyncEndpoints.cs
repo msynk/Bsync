@@ -341,16 +341,11 @@ public static class SyncEndpoints
         site.Count(Ok);
         var signal = System.Threading.Channels.Channel.CreateBounded<bool>(
             new System.Threading.Channels.BoundedChannelOptions(1) { FullMode = System.Threading.Channels.BoundedChannelFullMode.DropWrite });
-        void OnCommitted(AuthorityCommit commit)
-        {
-            if (string.Equals(commit.Scope, scope, StringComparison.Ordinal))
-            {
-                signal.Writer.TryWrite(true);
-            }
-        }
 
-        notifier.Committed += OnCommitted;
+        // P3: only commits of this caller's scope reach this stream.
+        var subscription = HintHub.For(notifier).Subscribe(scope, () => signal.Writer.TryWrite(true));
         HintSubscribers.Add(1, new KeyValuePair<string, object?>("bsync.collection", site.Collection));
+        using var lifetime = StreamLifetime(http, options);
         try
         {
             http.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
@@ -359,7 +354,7 @@ public static class SyncEndpoints
             http.Response.Headers.CacheControl = "no-store";
             signal.Writer.TryWrite(true);
 
-            var aborted = http.RequestAborted;
+            var aborted = lifetime.Token;
             while (!aborted.IsCancellationRequested)
             {
                 using var keepAlive = CancellationTokenSource.CreateLinkedTokenSource(aborted);
@@ -381,13 +376,25 @@ public static class SyncEndpoints
         }
         catch (OperationCanceledException)
         {
-            // The client disconnected.
+            // The client disconnected, or the stream reached its lifetime and the client reconnects.
         }
         finally
         {
-            notifier.Committed -= OnCommitted;
+            subscription.Dispose();
             HintSubscribers.Add(-1, new KeyValuePair<string, object?>("bsync.collection", site.Collection));
         }
+    }
+
+    /// <summary>Ends with the request, or when the stream reached <see cref="SyncEndpointOptions.MaxHintStreamLifetime"/> (P3).</summary>
+    private static CancellationTokenSource StreamLifetime(HttpContext http, SyncEndpointOptions options)
+    {
+        var lifetime = CancellationTokenSource.CreateLinkedTokenSource(http.RequestAborted);
+        if (options.MaxHintStreamLifetime != Timeout.InfiniteTimeSpan)
+        {
+            lifetime.CancelAfter(options.MaxHintStreamLifetime);
+        }
+
+        return lifetime;
     }
 
     /// <summary>
@@ -410,22 +417,27 @@ public static class SyncEndpoints
             .Distinct(StringComparer.Ordinal)
             .ToList();
         site.Count(Ok);
-        var signal = System.Threading.Channels.Channel.CreateUnbounded<string>();
-        var handlers = new List<(ISyncCommitNotifier Notifier, Action<AuthorityCommit> Handler)>();
-        foreach (var collection in requested)
+
+        // P3: a bounded wake-up plus the set of collections due, so a burst of commits never queues without limit; each
+        // collection subscribes once for this caller's scope.
+        var wake = System.Threading.Channels.Channel.CreateBounded<bool>(
+            new System.Threading.Channels.BoundedChannelOptions(1) { FullMode = System.Threading.Channels.BoundedChannelFullMode.DropWrite });
+        var due = new HashSet<string>(StringComparer.Ordinal);
+        void Signal(string collection)
         {
-            Action<AuthorityCommit> handler = commit =>
+            lock (due)
             {
-                if (string.Equals(commit.Scope, scope, StringComparison.Ordinal))
-                {
-                    signal.Writer.TryWrite(collection);
-                }
-            };
-            notifiers[collection].Committed += handler;
-            handlers.Add((notifiers[collection], handler));
+                due.Add(collection);
+            }
+
+            wake.Writer.TryWrite(true);
         }
 
+        var subscriptions = requested
+            .Select(collection => HintHub.For(notifiers[collection]).Subscribe(scope, () => Signal(collection)))
+            .ToList();
         HintSubscribers.Add(1, new KeyValuePair<string, object?>("bsync.collection", site.Collection));
+        using var lifetime = StreamLifetime(http, options);
         try
         {
             http.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
@@ -434,11 +446,10 @@ public static class SyncEndpoints
             http.Response.Headers.CacheControl = "no-store";
             foreach (var collection in requested)
             {
-                signal.Writer.TryWrite(collection);
+                Signal(collection);
             }
 
-            var aborted = http.RequestAborted;
-            var due = new HashSet<string>(StringComparer.Ordinal);
+            var aborted = lifetime.Token;
             while (!aborted.IsCancellationRequested)
             {
                 using var keepAlive = CancellationTokenSource.CreateLinkedTokenSource(aborted);
@@ -447,18 +458,16 @@ public static class SyncEndpoints
                 try
                 {
                     // Coalesce: one event per collection however many commits arrived meanwhile.
-                    due.Add(await signal.Reader.ReadAsync(keepAlive.Token));
-                    while (signal.Reader.TryRead(out var more))
+                    await wake.Reader.ReadAsync(keepAlive.Token);
+                    lock (due)
                     {
-                        due.Add(more);
-                    }
+                        foreach (var collection in due)
+                        {
+                            message.Append("event: hint\ndata: ").Append(collection).Append("\n\n");
+                        }
 
-                    foreach (var collection in due)
-                    {
-                        message.Append("event: hint\ndata: ").Append(collection).Append("\n\n");
+                        due.Clear();
                     }
-
-                    due.Clear();
                 }
                 catch (OperationCanceledException) when (!aborted.IsCancellationRequested)
                 {
@@ -471,13 +480,13 @@ public static class SyncEndpoints
         }
         catch (OperationCanceledException)
         {
-            // The client disconnected.
+            // The client disconnected, or the stream reached its lifetime and the client reconnects.
         }
         finally
         {
-            foreach (var (notifier, handler) in handlers)
+            foreach (var subscription in subscriptions)
             {
-                notifier.Committed -= handler;
+                subscription.Dispose();
             }
 
             HintSubscribers.Add(-1, new KeyValuePair<string, object?>("bsync.collection", site.Collection));

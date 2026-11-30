@@ -59,6 +59,19 @@ User-visible changes per release. Pre-1.0: a minor release may break, a patch re
   `key-locked`) instead of failing it for good; an unexpected exception is recorded on its job (`unexpected-error`,
   retried with backoff, failed after five attempts) instead of leaving it `Running` and making `DrainAsync` throw. New
   `BlobTransferManager.ListAsync(state)` and `ResumeCredentialWaitsAsync()` (call it after the host renewed credentials).
+- **In-memory authorities are documented as non-production (P8):** `InMemorySyncServer` and `ScopedAuthority` keep
+  everything in memory and sort whole collections under one lock; the production checklist now says to use a database
+  authority.
+- **Hint streams scale with scopes (P3, endpoint part):** hint streams subscribe through one handler per authority,
+  keyed by scope, so a commit wakes only its own scope's streams and opening or closing a stream is O(1); the
+  multiplexed stream's queue is bounded (one wake-up plus the set of collections due). Streams end after
+  `SyncEndpointOptions.MaxHintStreamLifetime` (default one hour), and the client's reconnect is authenticated and
+  scoped again. SQL Server still polls every feed every 5 s.
+- **Fewer metadata round trips (P14):** a read-model rebuild no longer reads every staged row before writing it (each
+  row is written "must not exist", and only a refused write is examined for a duplicate source id), and
+  `IndexedDbOrchestrationStore` keeps one connection per database and tab instead of opening the database for every
+  call. The connection closes itself when another tab upgrades or deletes the database, and when the last store of the
+  tab is disposed.
 - **Counts and the resnapshot sweep scale (P12):** counting a whole collection (`CountAsync` without `Where` or an
   index) asks the store (`ILocalStore.CountLiveAsync`: `SELECT COUNT` in SQLite, the `live` index in IndexedDB) instead of
   reading every document; `ServerSyncCollection.CountAsync` reads the scope once instead of once per page; the

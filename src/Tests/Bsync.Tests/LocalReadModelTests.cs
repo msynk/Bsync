@@ -104,6 +104,40 @@ public sealed class LocalReadModelTests
         Assert.Null(third.Continuation);
     }
 
+    /// <summary>Counts single-record reads.</summary>
+    private sealed class CountingStore(IOrchestrationStore inner) : IOrchestrationStore
+    {
+        public int Reads;
+
+        public Task<OrchestrationRecord?> ReadAsync(string key, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref Reads);
+            return inner.ReadAsync(key, cancellationToken);
+        }
+
+        public Task<IReadOnlyList<OrchestrationRecord>> ReadPageAsync(string prefix, string? afterKey, int limit, CancellationToken cancellationToken = default) =>
+            inner.ReadPageAsync(prefix, afterKey, limit, cancellationToken);
+
+        public Task<bool> TryWriteAsync(IReadOnlyList<OrchestrationMutation> mutations, OrchestrationFence? fence = null, CancellationToken cancellationToken = default) =>
+            inner.TryWriteAsync(mutations, fence, cancellationToken);
+
+        public Task DeleteAllAsync(CancellationToken cancellationToken = default) => inner.DeleteAllAsync(cancellationToken);
+
+        public ValueTask DisposeAsync() => inner.DisposeAsync();
+    }
+
+    [Fact(DisplayName = "P14: staging a generation does not read every row back before writing it")]
+    public async Task StagingDoesNotReadEachRow()
+    {
+        var store = new CountingStore(new InMemoryOrchestrationStore());
+        var model = new LocalReadModel(store, "tasks");
+
+        Assert.True(await model.RebuildAsync("1", "snapshot", Rows(1000), Budget));
+
+        Assert.InRange(store.Reads, 1, 40); // a few per 128-row batch for the state record, never one per row
+        Assert.Equal(1000, (await (await model.OpenActiveAsync())!.ReadPageAsync(1000)).Rows.Count);
+    }
+
     [Fact]
     public async Task DuplicateSourceIdentityAcrossBatchesCannotActivate()
     {

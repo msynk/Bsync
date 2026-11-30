@@ -14,6 +14,30 @@ function open(name) {
   });
 }
 
+// P14: one connection per database and tab, opened on first use and kept; it closes itself when another tab upgrades or
+// deletes the database (versionchange) and is reopened by the next call. Stores count their users with initialize/release.
+const connections = new Map();
+const users = new Map();
+
+function connect(name) {
+  let pending = connections.get(name);
+  if (!pending) {
+    pending = open(name).then(db => {
+      const forget = () => { if (connections.get(name) === pending) connections.delete(name); };
+      db.onversionchange = () => { db.close(); forget(); };
+      db.onclose = forget; // the browser closed it (storage cleared, for example)
+      return db;
+    });
+    pending.catch(() => { if (connections.get(name) === pending) connections.delete(name); });
+    connections.set(name, pending);
+  }
+  return pending;
+}
+
+function startTransaction(db, mode) {
+  return db.transaction('records', mode, mode === 'readwrite' ? { durability: 'strict' } : {});
+}
+
 function request(req) {
   return new Promise((resolve, reject) => {
     req.onsuccess = () => resolve(req.result);
@@ -22,33 +46,54 @@ function request(req) {
 }
 
 async function transaction(name, mode, action) {
-  const db = await open(name);
+  let db = await connect(name);
+  let tx;
   try {
-    const tx = db.transaction('records', mode, mode === 'readwrite' ? { durability: 'strict' } : {});
-    const done = new Promise((resolve, reject) => {
-      tx.oncomplete = resolve;
-      tx.onabort = () => reject(tx.error || new Error('Orchestration transaction aborted.'));
-      tx.onerror = () => {}; // abort owns rejection
-    });
-    try {
-      const value = await action(tx.objectStore('records'), tx);
-      await done;
-      return JSON.stringify(value);
-    } catch (error) {
-      try { tx.abort(); } catch { /* already completed/aborted */ }
-      await done.catch(() => {});
-      throw error;
-    }
-  } finally { db.close(); }
+    tx = startTransaction(db, mode);
+  } catch (error) {
+    if (error?.name !== 'InvalidStateError') throw error;
+    // The cached connection was closed under us: reopen once.
+    if (connections.get(name)) connections.delete(name);
+    db = await connect(name);
+    tx = startTransaction(db, mode);
+  }
+  const done = new Promise((resolve, reject) => {
+    tx.oncomplete = resolve;
+    tx.onabort = () => reject(tx.error || new Error('Orchestration transaction aborted.'));
+    tx.onerror = () => {}; // abort owns rejection
+  });
+  try {
+    const value = await action(tx.objectStore('records'), tx);
+    await done;
+    return JSON.stringify(value);
+  } catch (error) {
+    try { tx.abort(); } catch { /* already completed/aborted */ }
+    await done.catch(() => {});
+    throw error;
+  }
 }
 
-export async function initialize(name) { const db = await open(name); db.close(); return 'true'; }
+export async function initialize(name) {
+  await connect(name);
+  users.set(name, (users.get(name) ?? 0) + 1);
+  return 'true';
+}
+
+// The last store of this tab using the database closes the cached connection.
+export async function release(name) {
+  const remaining = (users.get(name) ?? 1) - 1;
+  if (remaining > 0) { users.set(name, remaining); return 'true'; }
+  users.delete(name);
+  const pending = connections.get(name);
+  connections.delete(name);
+  if (pending) { try { (await pending).close(); } catch { /* never opened */ } }
+  return 'true';
+}
 export async function requireFeatureVersion(name, required = 2) {
   if (required !== 2 && required !== 3) throw new DOMException("Unsupported feature version.", "VersionError");
-  const existing = await open(name);
-  const version = existing.version;
-  existing.close();
+  const version = (await connect(name)).version;
   if (version >= required) return 'true';
+  // The cached connection closes itself on the versionchange this upgrade raises.
   return new Promise((resolve, reject) => {
     let abandoned = false;
     const upgrade = indexedDB.open(name, required);

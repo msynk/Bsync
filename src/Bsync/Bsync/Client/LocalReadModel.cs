@@ -261,18 +261,24 @@ public sealed class LocalReadModel
                 _ = deadline.Remaining;
                 if (_retention is not null && (batch.Count > _retention.MaximumRows - stored.Rows ||
                     2L * characters > _retention.MaximumPayloadBytes - stored.PayloadBytes)) throw new ReadModelCapacityException();
-                // An existing row means a duplicate source ID. Never silently merge an incomplete snapshot.
-                foreach (var mutation in batch)
-                {
-                    token.ThrowIfCancellationRequested();
-                    if (await _store.ReadAsync(mutation.Key, token).ConfigureAwait(false) is not null)
-                        throw new InvalidDataException("Duplicate read-model row identity.");
-                }
                 _ = deadline.Remaining;
                 token.ThrowIfCancellationRequested();
-                status = status with { AppliedRows = checked(status.AppliedRows + batch.Count) };
-                batch.Add(new(stateKey, record.Revision, Encode(status)));
-                if (!await _store.TryWriteAsync(batch, lease.Fence, token).ConfigureAwait(false)) return false;
+                var next = status with { AppliedRows = checked(status.AppliedRows + batch.Count) };
+                var rows = batch.Count;
+                batch.Add(new(stateKey, record.Revision, Encode(next)));
+                // Every row is written "must not exist", so the write itself refuses an existing row (P14: no read per row).
+                if (!await _store.TryWriteAsync(batch, lease.Fence, token).ConfigureAwait(false))
+                {
+                    // Lost ownership, or an existing row: a duplicate source ID. Never silently merge an incomplete snapshot.
+                    for (var i = 0; i < rows; i++)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        if (await _store.ReadAsync(batch[i].Key, token).ConfigureAwait(false) is not null)
+                            throw new InvalidDataException("Duplicate read-model row identity.");
+                    }
+                    return false;
+                }
+                status = next;
                 stored = stored with { Rows = stored.Rows + batch.Count - 1, PayloadBytes = stored.PayloadBytes + 2L * characters };
                 record = (await _store.ReadAsync(stateKey, token).ConfigureAwait(false))!;
                 batch.Clear(); characters = 0;

@@ -30,6 +30,11 @@ namespace Bsync.Server;
 /// scope its own instance (<see cref="ScopedAuthority{TDocument}"/>). Intended for tests, samples and
 /// in-process hosting only.
 /// </para>
+/// <para>
+/// Not for production (P8): memory grows with every document, tombstone and receipt and is never released, and every
+/// pull sorts the whole collection under the one lock, so throughput falls as the data grows. Use the PostgreSQL or SQL
+/// Server authority for real data.
+/// </para>
 /// </remarks>
 /// <typeparam name="TDocument">The synchronized entity type.</typeparam>
 public sealed class InMemorySyncServer<TDocument> : ISyncAuthority<TDocument>, ISyncDocumentReader<TDocument>, ISyncCommitNotifier, ISyncPublisher<TDocument>, ISyncRetentionTarget

@@ -334,7 +334,9 @@ start is an error and is not retried.
   `text/event-stream`. The server sends `event: resync` once when the stream opens and again after commits in
   the caller's scope, plus comment lines as keep-alives. Events carry no document ids or data; a client that
   receives one pulls. Hints are best effort: clients MUST NOT rely on them for correctness and MUST keep
-  reconciling on their own schedule (I13). A server without hints answers `404`.
+  reconciling on their own schedule (I13). A server without hints answers `404`. A server MAY end a stream at any time
+  (the reference server does after `MaxHintStreamLifetime`, one hour by default, so the reconnect is authorized again);
+  clients reconnect with backoff, and the new stream's initial `resync` covers anything committed in between.
 - Service workers MUST NOT proxy sync requests. In particular, a proxied hint stream keeps the old worker busy,
   and some browsers then never let a new version take over.
 - Limits (maximum operations per push, maximum page size) are advertised in every pull response (`limits`,

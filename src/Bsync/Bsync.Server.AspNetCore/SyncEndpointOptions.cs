@@ -76,6 +76,19 @@ public sealed class SyncEndpointOptions
     public long MaxRequestBodyBytes { get; init; } = 4 * 1024 * 1024;
 
     /// <summary>
+    /// How long one hint stream stays open (P3). The server then ends it, and the client's reconnect passes
+    /// authentication and scope resolution again, so a revoked caller stops receiving hints within this time. Default
+    /// one hour; <see cref="Timeout.InfiniteTimeSpan"/> keeps streams open until the client leaves.
+    /// </summary>
+    public TimeSpan MaxHintStreamLifetime
+    {
+        get;
+        init => field = value > TimeSpan.Zero || value == Timeout.InfiniteTimeSpan
+            ? value
+            : throw new ArgumentOutOfRangeException(nameof(value), "The lifetime must be positive or infinite.");
+    } = TimeSpan.FromHours(1);
+
+    /// <summary>
     /// How many collections of one pull batch (<c>POST {prefix}/pull</c>) are pulled from their authorities at the same
     /// time. Default 4. A batch never has more parts than the group maps collections.
     /// </summary>

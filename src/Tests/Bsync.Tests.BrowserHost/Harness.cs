@@ -426,6 +426,29 @@ public static partial class Harness
         return string.Join(" ;; ", steps);
     }
 
+    /// <summary>P14: many orchestration calls on one store, then a second store that outlives the first.</summary>
+    [JSInvokable(nameof(OrchestrationRoundTrips))]
+    public static async Task<string> OrchestrationRoundTrips(string name, int count)
+    {
+        var account = new Bsync.Client.AccountScope("harness", "local", name);
+        var first = await Bsync.Blazor.IndexedDb.IndexedDbOrchestrationStore.OpenAsync(_js, account);
+        for (var i = 0; i < count; i++)
+        {
+            var key = "p14/" + i.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if (!await first.TryWriteAsync([new(key, null, "v")]) || (await first.ReadAsync(key))?.Payload != "v")
+            {
+                return "failed at " + i;
+            }
+        }
+
+        var second = await Bsync.Blazor.IndexedDb.IndexedDbOrchestrationStore.OpenAsync(_js, account);
+        await first.DisposeAsync();
+        var page = await second.ReadPageAsync("p14/", null, 1000);
+        await second.DeleteAllAsync();
+        await second.DisposeAsync();
+        return page.Count == count ? "ok" : "page " + page.Count;
+    }
+
     private static Bsync.Blazor.IndexedDb.BrowserPeerChannel? _peers;
     private static readonly System.Collections.Concurrent.ConcurrentQueue<string> PeerInbox = new();
 

@@ -468,6 +468,29 @@ public sealed class IndexedDbBrowserTests(BrowserFixture fixture)
         Assert.Equal(["kept:1048576", "completed:True", $"size:{2 * 1024 * 1024}"], resumed);
     }
 
+    [Theory(DisplayName = "P14: the orchestration store keeps one connection per database instead of opening it for every call")]
+    [MemberData(nameof(Browsers))]
+    public async Task OrchestrationStoreReusesItsConnection(string browser)
+    {
+        var (context, page) = await NewDeviceAsync(browser);
+        await using var _ = context;
+        await page.Page.EvaluateAsync("""
+            () => {
+              window.__orchestrationOpens = 0;
+              const open = IDBFactory.prototype.open;
+              IDBFactory.prototype.open = function (name, ...rest) {
+                if (String(name).startsWith('bsync-orchestration-')) window.__orchestrationOpens++;
+                return open.call(this, name, ...rest);
+              };
+            }
+            """);
+
+        var result = await page.CallAsync("OrchestrationRoundTrips", Unique("orchestration"), 25);
+        var opens = await page.Page.EvaluateAsync<int>("() => window.__orchestrationOpens");
+
+        Assert.Equal(("ok", 1), (result, opens));
+    }
+
     [Theory(DisplayName = "E1: tabs sharing a replica hear each other's changes and sync requests over a BroadcastChannel, never their own")]
     [MemberData(nameof(Browsers))]
     public async Task PeerChannelConnectsTabs(string browser)

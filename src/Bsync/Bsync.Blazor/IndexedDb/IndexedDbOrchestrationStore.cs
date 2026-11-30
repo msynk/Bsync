@@ -6,7 +6,10 @@ using Microsoft.JSInterop;
 
 namespace Bsync.Blazor.IndexedDb;
 
-/// <summary>Account-scoped orchestration metadata in IndexedDB schema 1. Browser eviction remains outside durability guarantees.</summary>
+/// <summary>
+/// Account-scoped orchestration metadata in IndexedDB schema 1. Browser eviction remains outside durability guarantees.
+/// The tab keeps one connection per database while a store is open (P14); dispose the store to close it.
+/// </summary>
 public sealed class IndexedDbOrchestrationStore : IOrchestrationFeatureStore
 {
     private readonly IJSObjectReference _module;
@@ -81,6 +84,8 @@ public sealed class IndexedDbOrchestrationStore : IOrchestrationFeatureStore
     public async ValueTask DisposeAsync()
     {
         if (_disposed) return;
+        try { await CallAsync("release", CancellationToken.None).ConfigureAwait(false); }
+        catch (Exception error) when (error is LocalStoreUnavailableException or JSDisconnectedException) { /* the tab is closing */ }
         _disposed = true;
         await _module.DisposeAsync().ConfigureAwait(false);
     }

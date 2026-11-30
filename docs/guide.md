@@ -727,6 +727,8 @@ one `bsync.document_access` row per principal per document with read membership.
 
 #### 9. Production checklist
 
+- A database authority (PostgreSQL or SQL Server). `InMemorySyncServer` and `ScopedAuthority` are for tests, samples
+  and in-process hosting: they keep everything in memory forever and sort whole collections under one lock (P8).
 - Backups and a **tested** restore that starts a new epoch with a version floor.
 - Receipt retention longer than the longest offline period; a tombstone retention users understand.
 - Alerts on rejections, conflicts and `bsync.server.requests{result="unavailable"}`.

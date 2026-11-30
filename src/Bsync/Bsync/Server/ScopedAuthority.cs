@@ -7,6 +7,11 @@ namespace Bsync.Server;
 /// Routes each call to a separate authority per <see cref="SyncCallContext.Scope"/>, so feeds, versions and
 /// operation receipts of different scopes (tenants) are fully isolated (I07).
 /// </summary>
+/// <remarks>
+/// For tests, samples and in-process hosting (P8): every scope ever seen keeps its authority for the router's lifetime
+/// (nothing is evicted, since evicting an in-memory authority would lose its data), so memory grows with the number of
+/// scopes. The database authorities isolate scopes themselves and need no router.
+/// </remarks>
 /// <typeparam name="TDocument">The synchronized entity type.</typeparam>
 public sealed class ScopedAuthority<TDocument> : ISyncAuthority<TDocument>, ISyncDocumentReader<TDocument>, ISyncCommitNotifier, ISyncPublisher<TDocument>
     where TDocument : class, ISyncEntity
