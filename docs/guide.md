@@ -1036,7 +1036,7 @@ so no network was involved. SQLite used `synchronous=FULL` unless noted. Numbers
 | Reconnect, 10,000 queued writes | 824 ms (643 MB alloc.) | 2.36 s (900 MB alloc.) |
 | New replica pulls 10,000 docs | 243 ms | 1.00 s |
 | New replica pulls 100,000 docs | 6.8 s (2.43 GB alloc.) | 14.3 s (3.57 GB alloc.) |
-| Allocated per pushed document | 14.5 KB | 47.2 KB |
+| Allocated per pushed document | 14.5 KB | 47.2 KB (23.6 KB in 0.6.0, same benchmark, `push-alloc sqlite-full`) |
 | SQLite file size, 10,000 clean docs | – | 14.5 MB (1,445 B/doc) |
 | Peak working set, open SQLite replica and read one page, 10k / 50k docs | – | 63.6 MiB / 154.9 MiB |
 | `ThreeWayMerge.Merge`, ~1 KiB doc | 12.6 µs | – |
@@ -1063,7 +1063,6 @@ unindexed ordered page misses at 50,000 documents (and at 10,000 with SQLite). N
 | PostgreSQL serializes each document about six times per operation | P6 |
 | IndexedDB and browsers have no measurements; interop encodes documents three times | P9, P10 |
 | A filtered `CountAsync` without an index reads every document; while two writers with different index sets alternate, index queries evaluate the collection in memory | P11 |
-| SQLite allocates 47 KB per pushed document, against 14.5 KB in memory | P13 |
 | Blazor Server sorts the whole scope (up to 10,000 documents) for a custom order or an index range | P15 |
 | v1 encrypted appends rewrite the whole partial (quadratic for large objects; use chunked v2) | ADR-025 |
 | No phone, tablet or network-latency measurements; per-target budgets, peak memory, write amplification and cancellation latency are not measured | R8, E6 |

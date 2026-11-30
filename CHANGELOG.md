@@ -59,6 +59,15 @@ User-visible changes per release. Pre-1.0: a minor release may break, a patch re
   `key-locked`) instead of failing it for good; an unexpected exception is recorded on its job (`unexpected-error`,
   retried with backoff, failed after five attempts) instead of leaving it `Running` and making `DrainAsync` throw. New
   `BlobTransferManager.ListAsync(state)` and `ResumeCredentialWaitsAsync()` (call it after the host renewed credentials).
+- **IndexedDB skips unused results (P10, part):** a write whose result the engine ignores (push acknowledgements) is
+  no longer deserialized again after commit, and an unchanged record is not deserialized twice.
+- **SQLite push path allocates half as much (P13):** about 24 KB per pushed document instead of 47 KB (the in-memory
+  store needs about 14 KB); pushing 10,000 queued writes went from about 2.4 s to 1.1 s on the benchmark machine.
+  `UpdateAsync` reads and writes records through raw SQLite statements on its transaction, deserializing documents from
+  the UTF-8 bytes SQLite holds and binding them as UTF-8, never as UTF-16 strings; a pending payload or observed
+  document equal to the current one is compared by SQLite instead of being read and bound twice; pure engine transforms
+  write the documents they keep with the bytes they were read from; results the engine ignores are not rebuilt. The
+  index rebuild streams the collection instead of loading it. The stored format is unchanged.
 - **Unusable index keys recover (P11):** a store that declares an index rebuilds keys a writer with another index set
   left unusable when the index is next queried (`ILocalStore.PrepareIndexAsync`; at most once a minute, so two writers
   with different sets do not rebuild in turn), and an index walk that still has no usable keys evaluates the collection

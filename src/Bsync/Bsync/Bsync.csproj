@@ -19,6 +19,7 @@
   <ItemGroup>
     <InternalsVisibleTo Include="Bsync.Tests" />
     <InternalsVisibleTo Include="Bsync.Blazor" />
+    <InternalsVisibleTo Include="Bsync.Storage.Sqlite" />
   </ItemGroup>
 
 </Project>

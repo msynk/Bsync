@@ -25,16 +25,19 @@ namespace Bsync.Storage.Sqlite;
 /// </para>
 /// </remarks>
 /// <typeparam name="TDocument">The synchronized entity type.</typeparam>
-public sealed class SqliteLocalStore<TDocument> : ILocalStore<TDocument>
+public sealed partial class SqliteLocalStore<TDocument> : ILocalStore<TDocument>
     where TDocument : class, ISyncEntity
 {
     /// <summary>The schema version this implementation creates and understands.</summary>
     public const int SchemaVersion = SqliteSchema.CurrentVersion;
 
     private const string DatabaseScope = "";
+    // A pending payload or observed document equal to the current one (the common case) is compared by SQLite and read
+    // as '' instead of a second copy of the text (P13); a stored document is never empty JSON.
     private const string Columns =
         "id, current, base, base_version, is_dirty, local_revision, pending_id, pending_revision, pending_base_version, " +
-        "pending_payload, rejection_revision, rejection_code, rejection_message, observed, observed_version, generation, missing, " +
+        "CASE WHEN pending_payload = current THEN '' ELSE pending_payload END, rejection_revision, rejection_code, rejection_message, " +
+        "CASE WHEN observed = current THEN '' ELSE observed END, observed_version, generation, missing, " +
         "conflict_server, conflict_server_version, conflict_local, conflict_base, group_id, group_members, pending_group, pending_group_size, base_same, " +
         "rejection_arguments";
 
@@ -139,13 +142,20 @@ public sealed class SqliteLocalStore<TDocument> : ILocalStore<TDocument>
         var newHighWater = highWater;
         foreach (var update in updates)
         {
-            var existing = await ReadRecordAsync(connection, transaction, update.Id, cancellationToken, commands).ConfigureAwait(false);
+            // A pure transform never mutates what it reads, so the documents it keeps are written back with the text they
+            // were read from instead of being serialized again (P13).
+            commands.Texts = update.Pure ? new Dictionary<TDocument, byte[]>(ReferenceEqualityComparer.Instance) : null;
+            cancellationToken.ThrowIfCancellationRequested();
+            var existing = ReadRecordRaw(connection, commands, update.Id);
             var next = update.Transform(existing);
             if (next is null)
             {
-                // Re-read so the caller never receives the transform's (possibly mutated) working copy.
+                // Re-read so the caller never receives the transform's (possibly mutated) working copy, unless the
+                // transform is pure (it never mutates its input) or the caller does not read the result (P13).
                 results.Add(new RecordUpdateResult<TDocument>(
-                    existing is null ? null : await ReadRecordAsync(connection, transaction, update.Id, cancellationToken, commands).ConfigureAwait(false),
+                    existing is null || update.ResultUnused ? null
+                        : update.Pure ? existing
+                        : ReadRecordRaw(connection, commands, update.Id),
                     Changed: false));
                 continue;
             }
@@ -155,7 +165,7 @@ public sealed class SqliteLocalStore<TDocument> : ILocalStore<TDocument>
                 throw new InvalidOperationException($"Transform for '{update.Id}' returned a record with id '{next.Current.Id}'.");
             }
 
-            var written = await WriteRecordAsync(connection, transaction, next, commands, cancellationToken).ConfigureAwait(false);
+            var written = WriteRecordRaw(connection, commands, next, copy: !update.ResultUnused);
             if (maintainIndexes && _indexes.Count > 0)
             {
                 await WriteIndexRowsAsync(connection, transaction, written, cancellationToken).ConfigureAwait(false);
@@ -167,7 +177,8 @@ public sealed class SqliteLocalStore<TDocument> : ILocalStore<TDocument>
             }
 
             // The committed state, rebuilt from the JSON just written: as independent as a re-read, without the query.
-            results.Add(new RecordUpdateResult<TDocument>(written, Changed: true));
+            // None when the caller does not read it (P13).
+            results.Add(new RecordUpdateResult<TDocument>(update.ResultUnused ? null : written, Changed: true));
         }
 
         if (newHighWater > highWater)
@@ -615,22 +626,18 @@ public sealed class SqliteLocalStore<TDocument> : ILocalStore<TDocument>
 
         if (_indexes.Count > 0)
         {
-            var live = new List<(byte[] IdKey, TDocument Document)>();
-            await using (var read = connection.CreateCommand())
-            {
-                read.Transaction = transaction;
-                read.CommandText = "SELECT id_key, current FROM bs_records WHERE collection = $c AND missing = 0 AND deleted = 0";
-                read.Parameters.AddWithValue("$c", _collection);
-                await using var reader = await read.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-                {
-                    live.Add(((byte[])reader.GetValue(0), Deserialize(reader.GetString(1))));
-                }
-            }
-
+            // P13: one document at a time, inserting its rows while the scan continues (SQLite allows writing another
+            // table during a read on the same connection), so memory does not grow with the collection.
             await using var insert = InsertIndexCommand(connection, transaction);
-            foreach (var (idKey, document) in live)
+            await using var read = connection.CreateCommand();
+            read.Transaction = transaction;
+            read.CommandText = "SELECT id_key, current FROM bs_records WHERE collection = $c AND missing = 0 AND deleted = 0";
+            read.Parameters.AddWithValue("$c", _collection);
+            await using var reader = await read.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
+                var idKey = (byte[])reader.GetValue(0);
+                var document = Deserialize(reader.GetString(1));
                 foreach (var index in _indexes)
                 {
                     insert.Parameters["$name"].Value = index.Name;
@@ -852,8 +859,20 @@ public sealed class SqliteLocalStore<TDocument> : ILocalStore<TDocument>
 
         public SqliteCommand? Write { get; set; }
 
+        /// <summary>For a pure update: the UTF-8 text each document of the record was read from (P13).</summary>
+        public Dictionary<TDocument, byte[]>? Texts { get; set; }
+
+        /// <summary>The raw read and write statements of the transaction (P13), finalized on disposal.</summary>
+        public SQLitePCL.sqlite3_stmt? RawRead { get; set; }
+
+        public SQLitePCL.sqlite3_stmt? RawWrite { get; set; }
+
+        public Dictionary<string, int>? WriteParameters { get; set; }
+
         public async ValueTask DisposeAsync()
         {
+            RawRead?.Dispose();
+            RawWrite?.Dispose();
             if (Read is not null)
             {
                 await Read.DisposeAsync().ConfigureAwait(false);
@@ -890,8 +909,9 @@ public sealed class SqliteLocalStore<TDocument> : ILocalStore<TDocument>
 
         var pendingId = NullableString(6);
         var rejectionCode = NullableString(11);
-        var observed = NullableString(13);
         var current = reader.GetString(1);
+        string? SameAsCurrent(string? text) => text is { Length: 0 } ? current : text;
+        var observed = SameAsCurrent(NullableString(13));
         var baseDocument = reader.GetInt64(25) != 0 ? current : NullableString(2);
         return new SyncRecord<TDocument>(Deserialize(current), baseDocument is null ? null : Deserialize(baseDocument), reader.GetInt64(4) != 0)
         {
@@ -899,7 +919,7 @@ public sealed class SqliteLocalStore<TDocument> : ILocalStore<TDocument>
             LocalRevision = reader.GetInt64(5),
             Pending = pendingId is null
                 ? null
-                : new PendingOperation<TDocument>(pendingId, reader.GetInt64(7), NullableInt64(8), Deserialize(reader.GetString(9)))
+                : new PendingOperation<TDocument>(pendingId, reader.GetInt64(7), NullableInt64(8), Deserialize(SameAsCurrent(reader.GetString(9))!))
                 {
                     Group = NullableString(23),
                     GroupSize = reader.IsDBNull(24) ? 0 : reader.GetInt32(24),
@@ -924,102 +944,6 @@ public sealed class SqliteLocalStore<TDocument> : ILocalStore<TDocument>
             Group = NullableString(21) is { } groupId
                 ? new SyncGroup(groupId, JsonSerializer.Deserialize(reader.GetString(22), SqliteJson.Default.StringArray)!)
                 : null,
-        };
-    }
-
-    private async Task<SyncRecord<TDocument>> WriteRecordAsync(SqliteConnection connection, SqliteTransaction transaction, SyncRecord<TDocument> record, UpdateCommands commands, CancellationToken cancellationToken)
-    {
-        // Each distinct document instance is serialized once (current, base and payload are often the same one), and the
-        // returned copy is deserialized from exactly what was written (D9).
-        var texts = new Dictionary<TDocument, string>(4, ReferenceEqualityComparer.Instance);
-        var copies = new Dictionary<string, TDocument>(4, StringComparer.Ordinal);
-        string Text(TDocument document) => texts.TryGetValue(document, out var text) ? text : texts[document] = Serialize(document);
-        TDocument Copy(string text) => copies.TryGetValue(text, out var copy) ? copy : copies[text] = Deserialize(text);
-
-        var reused = commands.Write is not null;
-        var command = commands.Write ??= connection.CreateCommand();
-        command.Transaction = transaction;
-        command.CommandText = reused ? command.CommandText : """
-            INSERT OR REPLACE INTO bs_records (
-                collection, id, id_key, current, updated_at, deleted, base, base_version, is_dirty, local_revision,
-                pending_id, pending_revision, pending_base_version, pending_payload,
-                rejection_revision, rejection_code, rejection_message, observed, observed_version, generation, missing,
-                conflict_server, conflict_server_version, conflict_local, conflict_base,
-                group_id, group_members, pending_group, pending_group_size, base_same, rejection_arguments)
-            VALUES ($c, $id, $key, $current, $updated, $deleted, $base, $baseVersion, $dirty, $revision,
-                $pendingId, $pendingRevision, $pendingBase, $pendingPayload,
-                $rejectionRevision, $rejectionCode, $rejectionMessage, $observed, $observedVersion, $generation, $missing,
-                $conflictServer, $conflictServerVersion, $conflictLocal, $conflictBase,
-                $groupId, $groupMembers, $pendingGroup, $pendingGroupSize, $baseSame, $rejectionArguments)
-            """;
-        var p = command.Parameters;
-        void Set(string name, object value)
-        {
-            if (reused)
-            {
-                p[name].Value = value;
-            }
-            else
-            {
-                p.AddWithValue(name, value);
-            }
-        }
-
-        Set("$c", _collection);
-        Set("$id", record.Current.Id);
-        Set("$key", OrdinalKey(record.Current.Id));
-        var current = Text(record.Current);
-        var baseJson = record.Base is null ? null : Text(record.Base);
-        var baseSame = baseJson is not null && baseJson == current;
-        Set("$current", current);
-        Set("$updated", record.Current.UpdatedAt.Encode());
-        Set("$deleted", record.Current.Deleted ? 1 : 0);
-        Set("$base", baseSame || baseJson is null ? DBNull.Value : baseJson);
-        Set("$baseSame", baseSame ? 1 : 0);
-        Set("$baseVersion", (object?)record.BaseVersion ?? DBNull.Value);
-        Set("$dirty", record.IsDirty ? 1 : 0);
-        Set("$revision", record.LocalRevision);
-        Set("$pendingId", (object?)record.Pending?.OperationId ?? DBNull.Value);
-        Set("$pendingRevision", (object?)record.Pending?.Revision ?? DBNull.Value);
-        Set("$pendingBase", (object?)record.Pending?.BaseVersion ?? DBNull.Value);
-        var payload = record.Pending is null ? null : Text(record.Pending.Payload);
-        Set("$pendingPayload", (object?)payload ?? DBNull.Value);
-        Set("$rejectionRevision", (object?)record.Rejection?.Revision ?? DBNull.Value);
-        Set("$rejectionCode", (object?)record.Rejection?.ErrorCode ?? DBNull.Value);
-        Set("$rejectionMessage", (object?)record.Rejection?.Message ?? DBNull.Value);
-        Set(
-            "$rejectionArguments",
-            record.Rejection?.Arguments is { Count: > 0 } rejectionArguments
-                ? JsonSerializer.Serialize(new Dictionary<string, string>(rejectionArguments, StringComparer.Ordinal), SqliteJson.Default.DictionaryStringString)
-                : DBNull.Value);
-        var observed = record.Observed is null ? null : Text(record.Observed);
-        Set("$observed", (object?)observed ?? DBNull.Value);
-        Set("$observedVersion", (object?)record.ObservedVersion ?? DBNull.Value);
-        Set("$generation", record.Generation);
-        Set("$missing", record.MissingAfterReset ? 1 : 0);
-        var conflictServer = record.Conflict is { } c ? Text(c.Server) : null;
-        var conflictLocal = record.Conflict is { } cl ? Text(cl.Local) : null;
-        var conflictBase = record.Conflict?.Base is { } cb ? Text(cb) : null;
-        Set("$conflictServer", (object?)conflictServer ?? DBNull.Value);
-        Set("$conflictServerVersion", (object?)record.Conflict?.ServerVersion ?? DBNull.Value);
-        Set("$conflictLocal", (object?)conflictLocal ?? DBNull.Value);
-        Set("$conflictBase", (object?)conflictBase ?? DBNull.Value);
-        Set("$groupId", (object?)record.Group?.Id ?? DBNull.Value);
-        Set("$groupMembers", record.Group is { } g ? JsonSerializer.Serialize(g.Members.ToArray(), SqliteJson.Default.StringArray) : DBNull.Value);
-        Set("$pendingGroup", (object?)record.Pending?.Group ?? DBNull.Value);
-        Set("$pendingGroupSize", record.Pending is { Group: not null } pg ? pg.GroupSize : DBNull.Value);
-        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-
-        return record with
-        {
-            Current = Copy(current),
-            Base = baseJson is null ? null : Copy(baseJson),
-            Pending = record.Pending is { } pending ? pending with { Payload = Copy(payload!) } : null,
-            Observed = observed is null ? null : Copy(observed),
-            Conflict = record.Conflict is { } conflict
-                ? conflict with { Server = Copy(conflictServer!), Local = Copy(conflictLocal!), Base = conflictBase is null ? null : Copy(conflictBase) }
-                : null,
-            Group = record.Group is { } group ? group with { Members = [.. group.Members] } : null,
         };
     }
 

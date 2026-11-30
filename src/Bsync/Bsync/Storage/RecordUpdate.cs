@@ -13,7 +13,7 @@ public sealed record RecordUpdate<TDocument>(string Id, Func<SyncRecord<TDocumen
     /// </summary>
     internal bool Pure { get; init; }
 
-    /// <summary>Set by the engine when it does not read the resulting record: the in-memory store then returns none (D9).</summary>
+    /// <summary>Set by the engine when it does not read the resulting record: the built-in stores then return none (D9, P10, P13).</summary>
     internal bool ResultUnused { get; init; }
 
     /// <summary>

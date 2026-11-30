@@ -159,11 +159,15 @@ public sealed partial class IndexedDbLocalStore<TDocument> : ILocalStore<TDocume
             for (var i = 0; i < updates.Count; i++)
             {
                 var stored = read.Records[i];
-                var next = updates[i].Transform(stored is null ? null : ToRecord(stored));
+                var existing = stored is null ? null : ToRecord(stored);
+                var next = updates[i].Transform(existing);
                 if (next is null)
                 {
+                    // A pure transform left its input alone, so it is the result; none when the caller ignores it (P10).
                     entries.Add(new IdbCommitEntry(ids[i], null, stored?.Stamp));
-                    results.Add(new RecordUpdateResult<TDocument>(stored is null ? null : ToRecord(stored), Changed: false));
+                    results.Add(new RecordUpdateResult<TDocument>(
+                        stored is null || updates[i].ResultUnused ? null : updates[i].Pure ? existing : ToRecord(stored),
+                        Changed: false));
                     continue;
                 }
 
@@ -174,7 +178,7 @@ public sealed partial class IndexedDbLocalStore<TDocument> : ILocalStore<TDocume
 
                 var dto = ToDto(next);
                 entries.Add(new IdbCommitEntry(ids[i], dto, stored?.Stamp));
-                results.Add(new RecordUpdateResult<TDocument>(ToRecord(dto), Changed: true));
+                results.Add(new RecordUpdateResult<TDocument>(updates[i].ResultUnused ? null : ToRecord(dto), Changed: true));
                 highWater = Max(highWater, next.Current.UpdatedAt);
                 if (next.Pending is { } pending)
                 {
