@@ -46,23 +46,35 @@ public sealed class EncryptedBlobCache : IBlobCache, IBlobCacheInventory
     public Task<long> GetStoredBytesAsync(CancellationToken cancellationToken = default) => ((IBlobCacheInventory)_backing).GetStoredBytesAsync(cancellationToken);
 
     /// <inheritdoc />
+    /// <remarks>
+    /// Answers from the plaintext length kept in the metadata (bound into the envelope's authenticated data, so a read of
+    /// tampered metadata still fails) without decrypting or taking the cache-wide lock (B2). The key must still be
+    /// available, so a locked account is never mistaken for an empty cache.
+    /// </remarks>
     public async Task<long?> SizeAsync(string sha256, CancellationToken cancellationToken = default)
     {
-        await using var held = await _locks.AcquireAsync(LockName, cancellationToken).ConfigureAwait(false);
         var (_, state) = await ReadAsync(sha256, cancellationToken).ConfigureAwait(false);
         if (state.Complete is null) return null;
-        var bytes = await DecryptAsync(sha256, state.Complete, true, cancellationToken).ConfigureAwait(false);
-        try { return bytes.LongLength; } finally { CryptographicOperations.ZeroMemory(bytes); }
+        await RequireKeyAsync(state.Complete, cancellationToken).ConfigureAwait(false);
+        return state.Complete.Length;
     }
 
     /// <inheritdoc />
+    /// <remarks>Answers from the metadata like <see cref="SizeAsync"/> (B2).</remarks>
     public async Task<long> PartialLengthAsync(string sha256, CancellationToken cancellationToken = default)
     {
-        await using var held = await _locks.AcquireAsync(LockName, cancellationToken).ConfigureAwait(false);
         var (_, state) = await ReadAsync(sha256, cancellationToken).ConfigureAwait(false);
         if (state.Partial is null) return 0;
-        var bytes = await DecryptAsync(sha256, state.Partial, false, cancellationToken).ConfigureAwait(false);
-        try { return bytes.LongLength; } finally { CryptographicOperations.ZeroMemory(bytes); }
+        await RequireKeyAsync(state.Partial, cancellationToken).ConfigureAwait(false);
+        return state.Partial.Length;
+    }
+
+    private async Task RequireKeyAsync(EncryptedBlobPart part, CancellationToken ct)
+    {
+        var reference = new LocalKeyReference(_writeKey.Account, part.KeyId, part.KeyVersion);
+        using var access = await _keys.AcquireAsync(reference, ct).ConfigureAwait(false);
+        if (access.Reference != reference) throw new CryptographicException("Key provider returned a different key identity.");
+        _ = access.Key; // Throws ReplicaKeyUnavailableException when the key is locked or gone.
     }
 
     /// <inheritdoc />

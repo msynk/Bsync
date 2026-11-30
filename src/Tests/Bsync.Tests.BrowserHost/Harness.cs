@@ -426,6 +426,27 @@ public static partial class Harness
         return string.Join(" ;; ", steps);
     }
 
+    /// <summary>B6: abandoned import staging is marked by one pass and removed by a later one; live staging and partials stay.</summary>
+    [JSInvokable(nameof(CollectStagingChecks))]
+    public static async Task<string> CollectStagingChecks(string name)
+    {
+        var store = await Bsync.Blazor.Blobs.BrowserBlobStore.OpenAsync(_js, name);
+        var abandoned = $"import-{Guid.NewGuid():N}";
+        var live = $"import-{Guid.NewGuid():N}";
+        var download = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(BlobContent(5, 1000)));
+        await store.AppendPartialAsync(abandoned, BlobContent(6, 300));
+        await store.AppendPartialAsync(live, BlobContent(7, 200));
+        await store.AppendPartialAsync(download, BlobContent(5, 100));
+        var before = await store.GetStoredBytesAsync();
+        var first = await store.CollectAbandonedImportsAsync(TimeSpan.Zero);
+        await store.AppendPartialAsync(live, BlobContent(8, 50)); // still being written
+        var second = await store.CollectAbandonedImportsAsync(TimeSpan.Zero);
+        var after = await store.GetStoredBytesAsync();
+        var lengths = $"{await store.PartialLengthAsync(abandoned)}|{await store.PartialLengthAsync(live)}|{await store.PartialLengthAsync(download)}";
+        await Bsync.Blazor.Blobs.BrowserBlobStore.DeleteAllAsync(_js, name);
+        return $"{first};{second};{before - after};{lengths}";
+    }
+
     /// <summary>F1: the first half of a transfer, before the page reloads.</summary>
     [JSInvokable(nameof(BlobFirstHalf))]
     public static async Task<string> BlobFirstHalf(string name)
@@ -540,6 +561,125 @@ public static partial class Harness
         {
             _lease = await IndexedDbReplicaLease.TryAcquireAsync(_js, name);
             return _lease is null ? "busy" : "acquired";
+        }
+        catch (Exception error)
+        {
+            return Error(error);
+        }
+    }
+
+    /// <summary>A8: writes one document with no key ("none") or the database's test key ("key").</summary>
+    [JSInvokable(nameof(WriteSealed))]
+    public static async Task<string> WriteSealed(string database, string keyMode, string id, string title)
+    {
+        try
+        {
+            await using var store = await IndexedDbLocalStore<ConformanceDocument>.OpenAsync(_js, SealedOptions(database, keyMode), ConformanceJsonContext.Default.ConformanceDocument);
+            await store.UpdateAsync([new(id, _ => new SyncRecord<ConformanceDocument>(new ConformanceDocument { Id = id, Title = title }, null, IsDirty: true) { LocalRevision = 1 })]);
+            return Ok();
+        }
+        catch (Exception error)
+        {
+            return Error(error);
+        }
+    }
+
+    /// <summary>A8: reads one document's title with no key ("none") or the database's test key ("key").</summary>
+    [JSInvokable(nameof(ReadSealed))]
+    public static async Task<string> ReadSealed(string database, string keyMode, string id)
+    {
+        try
+        {
+            await using var store = await IndexedDbLocalStore<ConformanceDocument>.OpenAsync(_js, SealedOptions(database, keyMode), ConformanceJsonContext.Default.ConformanceDocument);
+            return (await store.GetAsync(id))?.Current.Title ?? "missing";
+        }
+        catch (Exception error)
+        {
+            return Error(error);
+        }
+    }
+
+    private static IndexedDbStoreOptions SealedOptions(string database, string keyMode) => new()
+    {
+        DatabaseName = database,
+        Collection = "conformance",
+        EncryptionKey = TestKey(database, keyMode),
+    };
+
+    /// <summary>"none", or a key derived from the database name: "key" (first) and "key2" (rotated to).</summary>
+    private static byte[]? TestKey(string database, string keyMode) => keyMode switch
+    {
+        "none" => null,
+        "key" => System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(database)),
+        _ => System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(database + "#" + keyMode)),
+    };
+
+    /// <summary>A15: rotates the database's key; stopAfter >= 0 stops after that many records, as a crash would.</summary>
+    [JSInvokable(nameof(RotateSealed))]
+    public static async Task<string> RotateSealed(string database, string from, string to, int stopAfter)
+    {
+        try
+        {
+            return (await IndexedDbEncryption.RotateKeyAsync(_js, database, TestKey(database, from)!, TestKey(database, to)!, TimeSpan.FromSeconds(10), stopAfter, CancellationToken.None)).ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+        catch (Exception error)
+        {
+            return Error(error);
+        }
+    }
+
+    /// <summary>A15: a store opened before a rotation cannot write values sealed with the retired key.</summary>
+    [JSInvokable(nameof(WriteAfterRotation))]
+    public static async Task<string> WriteAfterRotation(string database)
+    {
+        try
+        {
+            await using var stale = await IndexedDbLocalStore<ConformanceDocument>.OpenAsync(_js, SealedOptions(database, "key"), ConformanceJsonContext.Default.ConformanceDocument);
+            if (await IndexedDbEncryption.RotateKeyAsync(_js, database, TestKey(database, "key")!, TestKey(database, "key2")!) < 1) return "nothing-rotated";
+            await stale.UpdateAsync([new("late", _ => new SyncRecord<ConformanceDocument>(new ConformanceDocument { Id = "late", Title = "old key" }, null, IsDirty: true) { LocalRevision = 1 })]);
+            return "written";
+        }
+        catch (Exception error)
+        {
+            return Error(error);
+        }
+    }
+
+    /// <summary>A14: opens a store with a short blocked timeout and closes it again.</summary>
+    [JSInvokable(nameof(OpenBlocked))]
+    public static async Task<string> OpenBlocked(string database, int timeoutMs)
+    {
+        try
+        {
+            await using var store = await IndexedDbLocalStore<ConformanceDocument>.OpenAsync(
+                _js,
+                new IndexedDbStoreOptions { DatabaseName = database, Collection = "notes", BlockedTimeout = TimeSpan.FromMilliseconds(timeoutMs) },
+                ConformanceJsonContext.Default.ConformanceDocument);
+            return Ok();
+        }
+        catch (Exception error)
+        {
+            return Error(error);
+        }
+    }
+
+    /// <summary>A7: requests a lease and cancels while the browser is answering.</summary>
+    [JSInvokable(nameof(TryLeaseCancelled))]
+    public static async Task<string> TryLeaseCancelled(string name)
+    {
+        using var cancel = new CancellationTokenSource();
+        try
+        {
+            // Cancelled once the request reached the browser (tests delay the grant by 300 ms).
+            cancel.CancelAfter(TimeSpan.FromMilliseconds(100));
+            var lease = await IndexedDbReplicaLease.TryAcquireAsync(_js, name, cancel.Token);
+            if (lease is null) return "busy";
+            await lease.DisposeAsync();
+            return "acquired";
+        }
+        catch (OperationCanceledException)
+        {
+            return "cancelled";
         }
         catch (Exception error)
         {

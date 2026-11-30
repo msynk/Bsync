@@ -34,6 +34,7 @@ static class Bsync.Server.AspNetCore.Blobs.SyncBlobCollector
   static System.Threading.Tasks.Task<System.ValueTuple<System.Int32, System.Int32>> CollectAsync(Bsync.Server.AspNetCore.Blobs.IBlobStore store, System.Func<System.Threading.CancellationToken, System.Threading.Tasks.Task<System.Collections.Generic.IReadOnlySet<System.String>>> referenced, System.TimeSpan minimumAge, System.TimeProvider time = null, System.Threading.CancellationToken cancellationToken = default)
 sealed class Bsync.Server.AspNetCore.Blobs.SyncBlobEndpointOptions
   System.Boolean RequireProtocolHeader { get; init; }
+  System.Func<Bsync.Server.SyncCallContext, System.String, System.Int64, System.Threading.CancellationToken, System.Threading.Tasks.ValueTask<System.Boolean>> AuthorizeUploadAsync { get; init; }
   System.Int64 MaxSize { get; init; }
   System.TimeSpan PresignedReadValidity { get; init; }
   System.TimeSpan PresignedWriteValidity { get; init; }
@@ -58,6 +59,7 @@ sealed class Bsync.Server.AspNetCore.SyncEndpointOptions
   ctor()
   static System.Func<Microsoft.AspNetCore.Http.HttpContext, System.String> SharedScope(System.String scope = "default")
 static class Bsync.Server.AspNetCore.SyncEndpoints
+  const System.String ActivitySourceName = "Bsync.Server"
   const System.String MeterName = "Bsync.Server"
   const System.String ProtocolVersion = "1"
   static Microsoft.AspNetCore.Routing.RouteGroupBuilder MapSyncCollection<TDocument>(Microsoft.AspNetCore.Routing.IEndpointRouteBuilder endpoints, System.String collection, Bsync.Server.ISyncAuthority<TDocument> authority, Bsync.Protocol.SyncJsonTypes<TDocument> json, Bsync.Server.AspNetCore.SyncEndpointOptions options, System.String prefix = "sync") where TDocument : class, Bsync.ISyncEntity

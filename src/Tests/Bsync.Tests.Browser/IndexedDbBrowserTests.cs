@@ -468,6 +468,20 @@ public sealed class IndexedDbBrowserTests(BrowserFixture fixture)
         Assert.Equal(["kept:1048576", "completed:True", $"size:{2 * 1024 * 1024}"], resumed);
     }
 
+    [Theory(DisplayName = "B6: the browser blob store removes import staging a crash left behind, and keeps live staging and partials")]
+    [MemberData(nameof(Browsers))]
+    public async Task AbandonedImportStagingIsCollected(string browser)
+    {
+        var (context, page) = await NewDeviceAsync(browser);
+        await using var _ = context;
+
+        var result = await page.CallAsync("CollectStagingChecks", Unique("staging"));
+
+        // First pass only marks; the second removes the 300 abandoned bytes. Stored bytes fell by 250 because the live
+        // staging grew by 50 in between.
+        Assert.Equal("0;300;250;0|250|100", result);
+    }
+
     [Theory(DisplayName = "ADR-018: IndexedDB keeps and uses index keys, falls back when another writer makes them unusable, and rebuilds on the next open")]
     [MemberData(nameof(Browsers))]
     public async Task IndexLifecycle(string browser)
@@ -626,6 +640,231 @@ public sealed class IndexedDbBrowserTests(BrowserFixture fixture)
         }
 
         Assert.True(acquired);
+    }
+
+    [Theory(DisplayName = "A7: cancelling a lease request while the browser grants it leaves the lease free for another tab")]
+    [MemberData(nameof(Browsers))]
+    public async Task CancelledLeaseIsNotLeaked(string browser)
+    {
+        var name = Unique("lease-cancel");
+        var context = await (await fixture.BrowserAsync(browser)).NewContextAsync();
+        await using var _ = context;
+        // The browser grants locks 300 ms late, so the cancellation always lands while the grant is pending.
+        await context.AddInitScriptAsync(
+            """
+            const original = LockManager.prototype.request;
+            LockManager.prototype.request = function (...args) {
+              return new Promise(resolve => setTimeout(resolve, 300)).then(() => original.apply(this, args));
+            };
+            """);
+        var owner = await HarnessPage.OpenAsync(context, fixture.BaseAddress);
+        var other = await HarnessPage.OpenAsync(context, fixture.BaseAddress);
+        Assert.Equal("acquired", await owner.CallAsync("TryLease", Unique("warm-up"))); // module imported: the request reaches the browser
+
+        Assert.Equal("cancelled", await owner.CallAsync("TryLeaseCancelled", name));
+        await Task.Delay(1000); // a leaked grant would have happened by now
+
+        Assert.Equal("acquired", await other.CallAsync("TryLease", name));
+    }
+
+    [Theory(DisplayName = "A7: a refused Web Locks request fails explicitly instead of never settling")]
+    [MemberData(nameof(Browsers))]
+    public async Task RefusedLeaseRequestSettles(string browser)
+    {
+        var context = await (await fixture.BrowserAsync(browser)).NewContextAsync();
+        await using var _ = context;
+        await context.AddInitScriptAsync("LockManager.prototype.request = function () { return Promise.reject(new DOMException('denied', 'SecurityError')); };");
+        var page = await HarnessPage.OpenAsync(context, fixture.BaseAddress);
+
+        Assert.Equal("error:store:unavailable", await page.CallAsync("TryLease", Unique("refused")));
+    }
+
+    private static Task<string> RawRecordsAsync(HarnessPage page, string database) => page.Page.EvaluateAsync<string>(
+        """
+        name => new Promise((resolve, reject) => {
+          const open = indexedDB.open(name);
+          open.onerror = () => reject(open.error);
+          open.onsuccess = () => {
+            const all = open.result.transaction("records").objectStore("records").getAll();
+            all.onsuccess = () => { open.result.close(); resolve(JSON.stringify(all.result)); };
+          };
+        })
+        """,
+        database);
+
+    [Theory(DisplayName = "A8: a plain value put into an encrypted IndexedDB replica outside the application is refused")]
+    [MemberData(nameof(Browsers))]
+    public async Task ForgedPlainValueIsRefused(string browser)
+    {
+        var (context, page) = await NewDeviceAsync(browser);
+        await using var _ = context;
+        var database = Unique("forged");
+        Assert.Equal("ok", await page.CallAsync("WriteSealed", database, "key", "n1", "sealed-title"));
+
+        // A copy of the sealed record under another id, its document replaced by plain JSON.
+        Assert.Equal("ok", await page.Page.EvaluateAsync<string>(
+            """
+            name => new Promise((resolve, reject) => {
+              const open = indexedDB.open(name);
+              open.onerror = () => reject(open.error);
+              open.onsuccess = () => {
+                const tx = open.result.transaction("records", "readwrite");
+                const store = tx.objectStore("records");
+                const get = store.get(["conformance", "n1"]);
+                get.onsuccess = () => {
+                  const forged = { ...get.result, id: "n2", current: JSON.stringify({ id: "n2", title: "forged" }) };
+                  delete forged.base;
+                  store.put(forged);
+                };
+                tx.oncomplete = () => { open.result.close(); resolve("ok"); };
+                tx.onabort = () => reject(tx.error);
+              };
+            })
+            """,
+            database));
+
+        Assert.Equal("sealed-title", await page.CallAsync("ReadSealed", database, "key", "n1"));
+        Assert.Equal("error:store:key", await page.CallAsync("ReadSealed", database, "key", "n2"));
+    }
+
+    [Theory(DisplayName = "A8: opening a plain IndexedDB replica with a key seals its existing documents in place")]
+    [MemberData(nameof(Browsers))]
+    public async Task PlainReplicaIsSealedOnFirstKeyedOpen(string browser)
+    {
+        var (context, page) = await NewDeviceAsync(browser);
+        await using var _ = context;
+        var database = Unique("seal-existing");
+        Assert.Equal("ok", await page.CallAsync("WriteSealed", database, "none", "n1", "plain-title-before"));
+        Assert.Contains("plain-title-before", await RawRecordsAsync(page, database), StringComparison.Ordinal);
+
+        Assert.Equal("plain-title-before", await page.CallAsync("ReadSealed", database, "key", "n1"));
+
+        var raw = await RawRecordsAsync(page, database);
+        Assert.DoesNotContain("plain-title-before", raw, StringComparison.Ordinal);
+        Assert.Contains("enc1:", raw, StringComparison.Ordinal);
+        Assert.Equal("error:store:key", await page.CallAsync("ReadSealed", database, "none", "n1"));
+        Assert.Equal("plain-title-before", await page.CallAsync("ReadSealed", database, "key", "n1"));
+    }
+
+    [Theory(DisplayName = "A15: rotating the key re-encrypts every document; only the new key opens the replica afterwards")]
+    [MemberData(nameof(Browsers))]
+    public async Task KeyRotation(string browser)
+    {
+        var (context, page) = await NewDeviceAsync(browser);
+        await using var _ = context;
+        var database = Unique("rotate");
+        foreach (var id in new[] { "n1", "n2", "n3" })
+        {
+            Assert.Equal("ok", await page.CallAsync("WriteSealed", database, "key", id, "title-" + id));
+        }
+
+        var before = await RawRecordsAsync(page, database);
+        Assert.Equal("3", await page.CallAsync("RotateSealed", database, "key", "key2", -1));
+
+        Assert.Equal("title-n2", await page.CallAsync("ReadSealed", database, "key2", "n2"));
+        Assert.Equal("error:store:key", await page.CallAsync("ReadSealed", database, "key", "n2"));
+        var after = await RawRecordsAsync(page, database);
+        Assert.DoesNotContain("title-", after, StringComparison.Ordinal);
+        Assert.NotEqual(before, after);
+    }
+
+    [Theory(DisplayName = "A15: an interrupted rotation blocks normal opens and finishes when run again")]
+    [MemberData(nameof(Browsers))]
+    public async Task InterruptedRotationResumes(string browser)
+    {
+        var (context, page) = await NewDeviceAsync(browser);
+        await using var _ = context;
+        var database = Unique("rotate-resume");
+        foreach (var id in new[] { "n1", "n2", "n3" })
+        {
+            Assert.Equal("ok", await page.CallAsync("WriteSealed", database, "key", id, "title-" + id));
+        }
+
+        Assert.Equal("error:store:interrupted", await page.CallAsync("RotateSealed", database, "key", "key2", 1));
+        Assert.Equal("error:store:key", await page.CallAsync("ReadSealed", database, "key", "n1"));
+        Assert.Equal("error:store:key", await page.CallAsync("ReadSealed", database, "key2", "n1"));
+        Assert.Equal("error:store:key", await page.CallAsync("RotateSealed", database, "key", "key3", -1)); // another target
+
+        Assert.Equal("2", await page.CallAsync("RotateSealed", database, "key", "key2", -1));
+        foreach (var id in new[] { "n1", "n2", "n3" })
+        {
+            Assert.Equal("title-" + id, await page.CallAsync("ReadSealed", database, "key2", id));
+        }
+    }
+
+    [Theory(DisplayName = "A15: a store opened before a rotation cannot write with the retired key")]
+    [MemberData(nameof(Browsers))]
+    public async Task StaleStoreCannotWriteAfterRotation(string browser)
+    {
+        var (context, page) = await NewDeviceAsync(browser);
+        await using var _ = context;
+        var database = Unique("rotate-stale");
+        Assert.Equal("ok", await page.CallAsync("WriteSealed", database, "key", "n1", "title-n1"));
+
+        Assert.Equal("error:store:key", await page.CallAsync("WriteAfterRotation", database));
+        Assert.Equal("missing", await page.CallAsync("ReadSealed", database, "key2", "late"));
+    }
+
+    [Theory(DisplayName = "A14: an open that succeeds after its blocked timeout is closed, so it never blocks a later upgrade")]
+    [MemberData(nameof(Browsers))]
+    public async Task AbandonedOpenIsClosed(string browser)
+    {
+        var database = Unique("blocked");
+        var (context, page) = await NewDeviceAsync(browser);
+        await using var _ = context;
+
+        // A schema 3 database held open by a connection that ignores version changes, as an old tab would.
+        Assert.Equal("ok", await page.Page.EvaluateAsync<string>(
+            """
+            name => new Promise(resolve => {
+              const request = indexedDB.open(name, 3);
+              request.onupgradeneeded = () => {
+                const db = request.result;
+                const records = db.createObjectStore("records", { keyPath: ["collection", "id"] });
+                for (const index of ["pending", "dirty", "stale", "visible", "live", "conflicts"]) records.createIndex(index, index + "Key");
+                db.createObjectStore("meta", { keyPath: ["collection", "key"] });
+              };
+              request.onsuccess = () => { window.__holder = request.result; resolve("ok"); };
+              request.onerror = () => resolve("error:" + request.error.name);
+            })
+            """,
+            database));
+
+        Assert.Equal("error:store:blocked", await page.CallAsync("OpenBlocked", database, 300));
+        await page.Page.EvaluateAsync("() => window.__holder.close()");
+        await Task.Delay(1000); // the abandoned open now completes
+
+        var upgrade = await page.Page.EvaluateAsync<string>(
+            """
+            name => new Promise(resolve => {
+              const request = indexedDB.open(name, 1000);
+              request.onsuccess = () => { request.result.close(); resolve("ok"); };
+              request.onerror = () => resolve("error:" + request.error.name);
+              request.onblocked = () => resolve("blocked");
+            })
+            """,
+            database);
+        Assert.Equal("ok", upgrade);
+    }
+
+    [Fact(DisplayName = "A14: after the browser closes the database (site data cleared), the store reopens it instead of failing forever")]
+    public async Task ClosedDatabaseIsReopened()
+    {
+        var database = Unique("reopen");
+        var (context, page) = await NewDeviceAsync("chromium");
+        await using var _ = context;
+        Assert.Equal("ok", await page.CallAsync("OpenReplica", database, "n"));
+        Assert.Equal("1", await page.CallAsync("Write", "a", "before"));
+
+        var cdp = await context.NewCDPSessionAsync(page.Page);
+        await cdp.SendAsync("Storage.clearDataForOrigin", new Dictionary<string, object>
+        {
+            ["origin"] = fixture.BaseAddress.GetLeftPart(UriPartial.Authority),
+            ["storageTypes"] = "indexeddb",
+        });
+        await Task.Delay(500);
+
+        Assert.Equal("1", await page.CallAsync("Write", "b", "after"));
     }
 
     [Theory(DisplayName = "T44 I01: unavailable IndexedDB is reported, not treated as durable success")]

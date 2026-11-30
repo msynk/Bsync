@@ -23,6 +23,7 @@ sealed class Bsync.Blazor.Blobs.BrowserBlobStore : Bsync.Blobs.IBlobCache, Bsync
   System.Threading.Tasks.Task<System.Collections.Generic.IReadOnlyList<System.String>> ListAsync(System.Threading.CancellationToken cancellationToken = default)
   System.Threading.Tasks.Task<System.Collections.Generic.IReadOnlyList<System.String>> ListCompletedPageAsync(System.String afterHash = null, System.Int32 limit = 100, System.Threading.CancellationToken cancellationToken = default)
   System.Threading.Tasks.Task<System.IO.Stream> OpenReadAsync(System.String sha256, System.Threading.CancellationToken cancellationToken = default)
+  System.Threading.Tasks.Task<System.Int64> CollectAbandonedImportsAsync(System.TimeSpan minimumAge, System.Int32 limit = 128, System.Threading.CancellationToken cancellationToken = default)
   System.Threading.Tasks.Task<System.Int64> GetStoredBytesAsync(System.Threading.CancellationToken cancellationToken = default)
   System.Threading.Tasks.Task<System.Int64> PartialLengthAsync(System.String sha256, System.Threading.CancellationToken cancellationToken = default)
   System.Threading.Tasks.Task<System.Int64?> SizeAsync(System.String sha256, System.Threading.CancellationToken cancellationToken = default)
@@ -48,6 +49,8 @@ sealed class Bsync.Blazor.IndexedDb.BrowserLifecycleWatcher : System.IAsyncDispo
   System.Threading.Tasks.ValueTask DisposeAsync()
   System.Void Wake()
   static System.Threading.Tasks.Task<Bsync.Blazor.IndexedDb.BrowserLifecycleWatcher> StartAsync(Microsoft.JSInterop.IJSRuntime js, System.Action wake, System.Threading.CancellationToken cancellationToken = default)
+static class Bsync.Blazor.IndexedDb.IndexedDbEncryption
+  static System.Threading.Tasks.Task<System.Int32> RotateKeyAsync(Microsoft.JSInterop.IJSRuntime js, System.String databaseName, System.Byte[] currentKey, System.Byte[] newKey, System.Threading.CancellationToken cancellationToken = default)
 sealed class Bsync.Blazor.IndexedDb.IndexedDbLocalStore<TDocument> : Bsync.Storage.ILocalStore<TDocument>, System.IAsyncDisposable where TDocument : class, Bsync.ISyncEntity
   System.Threading.Tasks.Task ResetClockHighWaterAsync(Bsync.Clocks.HlcTimestamp value, System.Threading.CancellationToken cancellationToken = default)
   System.Threading.Tasks.Task<Bsync.Clocks.HlcTimestamp> GetClockHighWaterAsync(System.Threading.CancellationToken cancellationToken = default)
@@ -90,7 +93,7 @@ sealed class Bsync.Blazor.IndexedDb.IndexedDbStoreOptions
   System.TimeSpan BlockedTimeout { get; init; }
   ctor()
 static class Bsync.Blazor.IndexedDb.IndexedDbSyncServiceCollectionExtensions
-  static Microsoft.Extensions.DependencyInjection.IServiceCollection AddBrowserSyncCollection<TDocument>(Microsoft.Extensions.DependencyInjection.IServiceCollection services, System.String collection, System.Text.Json.Serialization.Metadata.JsonTypeInfo<TDocument> documentType, System.Func<System.IServiceProvider, System.String, Bsync.Transport.ISyncTransport<TDocument>> transport, System.Func<System.IServiceProvider, System.Threading.CancellationToken, System.Threading.Tasks.Task<System.String>> resolveAccount = null, System.Func<Bsync.Client.SyncSessionOptions<TDocument>, Bsync.Client.SyncSessionOptions<TDocument>> configure = null, System.Collections.Generic.IEnumerable<Bsync.Storage.SyncIndex<TDocument>> indexes = null) where TDocument : class, Bsync.ISyncEntity
+  static Microsoft.Extensions.DependencyInjection.IServiceCollection AddBrowserSyncCollection<TDocument>(Microsoft.Extensions.DependencyInjection.IServiceCollection services, System.String collection, System.Text.Json.Serialization.Metadata.JsonTypeInfo<TDocument> documentType, System.Func<System.IServiceProvider, System.String, Bsync.Transport.ISyncTransport<TDocument>> transport, System.Func<System.IServiceProvider, System.Threading.CancellationToken, System.Threading.Tasks.Task<System.String>> resolveAccount = null, System.Func<Bsync.Client.SyncSessionOptions<TDocument>, Bsync.Client.SyncSessionOptions<TDocument>> configure = null, System.Collections.Generic.IEnumerable<Bsync.Storage.SyncIndex<TDocument>> indexes = null, System.Func<System.IServiceProvider, System.String, System.Threading.CancellationToken, System.Threading.Tasks.Task<System.Byte[]>> encryptionKey = null) where TDocument : class, Bsync.ISyncEntity
 sealed class Bsync.Blazor.ServerSyncClock
   Bsync.Clocks.HybridLogicalClock Clock { get; }
   ctor()

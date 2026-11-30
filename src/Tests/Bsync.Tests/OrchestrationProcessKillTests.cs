@@ -41,7 +41,10 @@ public sealed class OrchestrationProcessKillTests
             Assert.Equal(OfflinePackageReadiness.ReadyFreshnessUnknown, (await packages.PrepareAsync("manual", TimeSpan.FromSeconds(10), timeout.Token)).Readiness);
             Assert.Equal(BlobRepairState.Completed, (await transfers.GetRepairAsync(hash))!.State);
             Assert.Equal(BlobTransferState.Complete, (await transfers.GetAsync(hash, BlobTransferDirection.Download))!.State);
-            Assert.Equal(owners.Order(), (await cache.GetEntryAsync(hash)).Owners.Order());
+            // Other owners survive; the finished repair download released its own transfer pin (B4).
+            static IEnumerable<string> Others(IEnumerable<string> all) => all.Where(o => !o.StartsWith("transfers/", StringComparison.Ordinal)).Order();
+            Assert.Equal(Others(owners), Others((await cache.GetEntryAsync(hash)).Owners));
+            Assert.DoesNotContain((await cache.GetEntryAsync(hash)).Owners, o => o.StartsWith("transfers/", StringComparison.Ordinal));
         }
         finally
         {

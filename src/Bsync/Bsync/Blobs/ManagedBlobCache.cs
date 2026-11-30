@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -14,6 +15,12 @@ public sealed class BlobCapacityException() : IOException("Insufficient unprotec
 /// <param name="LastAccessUtc">Deterministic LRU ordering; hash breaks ties.</param>
 /// <param name="Owners">Stable owners, not a mutable reference count. Owners survive restart until explicitly released.</param>
 public sealed record BlobCacheEntry(int SchemaVersion, long Bytes, DateTimeOffset LastAccessUtc, string[] Owners);
+
+/// <summary>
+/// The running accounting total (B2): the sum of every entry's <see cref="BlobCacheEntry.Bytes"/>, kept in the same
+/// atomic write as each entry change, plus the bytes outside any entry (legacy, staging, retired) as last measured.
+/// </summary>
+internal sealed record BlobCacheSummary(int Schema, long Bytes, long Unaccounted, DateTimeOffset MeasuredUtc);
 
 /// <summary>
 /// Account-scoped cache decorator with durable owner pins and deterministic eviction. All cache users must use this
@@ -34,6 +41,9 @@ public sealed partial class ManagedBlobCache : IBlobCacheReplacement
     private readonly long _hard;
     private readonly TimeProvider _time;
     private const string Prefix = "cache/";
+    private const string SummaryKey = "cache-index/summary";
+    // Unpinned, nonempty entries keyed by last access then hash, so eviction reads the oldest without a scan (B2).
+    private const string LruPrefix = "cache-index/lru/";
     private static readonly System.Diagnostics.Metrics.Counter<long> CapacityRefusals = Bsync.Diagnostics.SyncDiagnostics.Meter.CreateCounter<long>(
         "bsync.cache.capacity_refusals", "{operation}", "Writes refused because protected content/reservations exhaust the configured hard budget.");
     private static BlobCapacityException CapacityExceeded() { CapacityRefusals.Add(1); return new(); }
@@ -56,11 +66,73 @@ public sealed partial class ManagedBlobCache : IBlobCacheReplacement
     }
     private async Task<BlobCacheEntry> Read(string hash, CancellationToken ct) =>
         await _store.ReadAsync(Key(hash), ct).ConfigureAwait(false) is { } record ? Decode(record) : new(1, 0, _time.GetUtcNow(), []);
+    private static bool Evictable(BlobCacheEntry entry) => entry.Owners.Length == 0 && entry.Bytes > 0;
+    private static string LruKey(string hash, BlobCacheEntry entry) =>
+        LruPrefix + entry.LastAccessUtc.UtcTicks.ToString("D19", CultureInfo.InvariantCulture) + "/" + hash;
+
+    /// <summary>
+    /// Writes an entry. Once the summary exists, the same atomic write moves the running total by the entry's byte change and
+    /// keeps the entry's LRU index record in step (B2); before that, the first reservation or reconciliation builds both.
+    /// </summary>
     private async Task Save(string hash, BlobCacheEntry entry, CancellationToken ct)
     {
         var record = await _store.ReadAsync(Key(hash), ct).ConfigureAwait(false);
-        if (!await _store.TryWriteAsync([new(Key(hash), record?.Revision, JsonSerializer.Serialize(entry, CacheJson.Default.BlobCacheEntry))], cancellationToken: ct).ConfigureAwait(false))
+        List<OrchestrationMutation> mutations = [new(Key(hash), record?.Revision, JsonSerializer.Serialize(entry, CacheJson.Default.BlobCacheEntry))];
+        if (await _store.ReadAsync(SummaryKey, ct).ConfigureAwait(false) is { } summaryRecord)
+        {
+            var previous = record is null ? null : Decode(record);
+            var summary = DecodeSummary(summaryRecord);
+            mutations.Add(new(SummaryKey, summaryRecord.Revision, JsonSerializer.Serialize(
+                summary with { Bytes = checked(summary.Bytes - (previous?.Bytes ?? 0) + entry.Bytes) }, CacheJson.Default.BlobCacheSummary)));
+            var before = previous is not null && Evictable(previous) ? LruKey(hash, previous) : null;
+            var after = Evictable(entry) ? LruKey(hash, entry) : null;
+            if (before != after)
+            {
+                if (before is not null && await _store.ReadAsync(before, ct).ConfigureAwait(false) is { } stale) mutations.Add(new(before, stale.Revision, null));
+                if (after is not null) mutations.Add(new(after, (await _store.ReadAsync(after, ct).ConfigureAwait(false))?.Revision, "1"));
+            }
+        }
+        if (!await _store.TryWriteAsync(mutations, cancellationToken: ct).ConfigureAwait(false))
             throw new InvalidOperationException("Cache metadata changed outside its exclusive lock.");
+    }
+    private static BlobCacheSummary DecodeSummary(OrchestrationRecord record)
+    {
+        var summary = JsonSerializer.Deserialize(record.Payload, CacheJson.Default.BlobCacheSummary)!;
+        if (summary.Schema != 1) throw new LocalStoreUnavailableException("outdated", "Unsupported blob cache summary; content retained.");
+        return summary;
+    }
+    private async Task<BlobCacheSummary?> ReadSummary(CancellationToken ct) =>
+        await _store.ReadAsync(SummaryKey, ct).ConfigureAwait(false) is { } record ? DecodeSummary(record) : null;
+    private async Task<BlobCacheSummary> WriteSummary(long recorded, long total, CancellationToken ct)
+    {
+        var summary = new BlobCacheSummary(1, recorded, Math.Max(0, total - recorded), _time.GetUtcNow());
+        var record = await _store.ReadAsync(SummaryKey, ct).ConfigureAwait(false);
+        if (!await _store.TryWriteAsync([new(SummaryKey, record?.Revision, JsonSerializer.Serialize(summary, CacheJson.Default.BlobCacheSummary))], cancellationToken: ct).ConfigureAwait(false))
+            throw new InvalidOperationException("Cache metadata changed outside its exclusive lock.");
+        return summary;
+    }
+    private async Task<long> Stored(string hash, CancellationToken ct) =>
+        checked((await _inner.SizeAsync(hash, ct).ConfigureAwait(false) ?? 0) + await _inner.PartialLengthAsync(hash, ct).ConfigureAwait(false));
+
+    /// <summary>Makes the LRU index match the entries exactly: removes stale records and adds missing ones.</summary>
+    private async Task RebuildIndex(CancellationToken ct)
+    {
+        var desired = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (hash, entry) in await Entries(ct).ConfigureAwait(false))
+            if (Evictable(entry)) desired.Add(LruKey(hash, entry));
+        string? after = null;
+        while (true)
+        {
+            var page = await _store.ReadPageAsync(LruPrefix, after, 1000, ct).ConfigureAwait(false);
+            var stale = page.Where(r => !desired.Remove(r.Key)).Select(r => new OrchestrationMutation(r.Key, r.Revision, null)).ToList();
+            if (stale.Count > 0 && !await _store.TryWriteAsync(stale, cancellationToken: ct).ConfigureAwait(false))
+                throw new InvalidOperationException("Cache metadata changed outside its exclusive lock.");
+            if (page.Count < 1000) break;
+            after = page[^1].Key;
+        }
+        foreach (var batch in desired.Order(StringComparer.Ordinal).Chunk(1000))
+            if (!await _store.TryWriteAsync(batch.Select(key => new OrchestrationMutation(key, null, "1")).ToList(), cancellationToken: ct).ConfigureAwait(false))
+                throw new InvalidOperationException("Cache metadata changed outside its exclusive lock.");
     }
     private async Task<List<(string Hash, BlobCacheEntry Entry)>> Entries(CancellationToken ct)
     {
@@ -101,14 +173,84 @@ public sealed partial class ManagedBlobCache : IBlobCacheReplacement
         await using var held = await _locks.AcquireAsync("metadata", cancellationToken).ConfigureAwait(false);
         return await Read(hash, cancellationToken).ConfigureAwait(false);
     }
+    /// <summary>
+    /// How long the measured bytes outside any entry (legacy files, staging, replaced content awaiting its last reader) are
+    /// trusted before a reservation measures the whole cache again (B2). Between measurements a reservation reads the
+    /// running total and the oldest index records only. Default five minutes.
+    /// </summary>
+    public TimeSpan MeasurementInterval { get; init; } = TimeSpan.FromMinutes(5);
+
     private async Task Reserve(string hash, long bytes, CancellationToken ct)
     {
         if (_inner is FileBlobCache native) await native.CollectRetiredAsync(cancellationToken: ct).ConfigureAwait(false);
-        while (true)
+        if (_inner is not IPlainBlobCache)
         {
+            // Encryption or chunking adds stored bytes no entry records, so only a full measurement is safe.
+            await ReserveExact(hash, bytes, ct).ConfigureAwait(false);
+            return;
+        }
+        var summary = await ReadSummary(ct).ConfigureAwait(false);
+        if (summary is null)
+        {
+            // First reservation on this cache (or on one written by an older version): build the index, then the total.
+            await RebuildIndex(ct).ConfigureAwait(false);
+            summary = await Measure(ct).ConfigureAwait(false);
+        }
+        else if (_time.GetUtcNow() - summary.MeasuredUtc >= MeasurementInterval)
+        {
+            summary = await Measure(ct).ConfigureAwait(false);
+        }
+        if (await TryReserveIndexed(hash, bytes, summary, ct).ConfigureAwait(false)) return;
+        // The running estimate (or the evictable index) is not enough: decide on an exact measurement before refusing.
+        await ReserveExact(hash, bytes, ct).ConfigureAwait(false);
+    }
+
+    private async Task<BlobCacheSummary> Measure(CancellationToken ct)
+    {
+        var (total, recorded, _) = await Scan(null, ct).ConfigureAwait(false);
+        return await WriteSummary(recorded, total, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>Reserves from the running total, evicting the oldest unpinned entries the index lists; false when not enough.</summary>
+    private async Task<bool> TryReserveIndexed(string hash, long bytes, BlobCacheSummary summary, CancellationToken ct)
+    {
         var current = await Read(hash, ct).ConfigureAwait(false);
-        long total = 0;
-        long knownStored = 0;
+        var currentStored = await Stored(hash, ct).ConfigureAwait(false);
+        var accountedCurrent = Math.Max(currentStored, current.Bytes);
+        var additional = Math.Max(0, bytes - accountedCurrent);
+        if (additional > _hard) throw CapacityExceeded();
+        var total = checked(summary.Bytes + summary.Unaccounted + Math.Max(0, currentStored - current.Bytes));
+        string? after = null;
+        while (total > _soft - additional)
+        {
+            var page = await _store.ReadPageAsync(LruPrefix, after, 32, ct).ConfigureAwait(false);
+            foreach (var record in page)
+            {
+                after = record.Key;
+                if (total <= _soft - additional) break;
+                var id = record.Key[^64..];
+                if (id == hash) continue;
+                var entry = await Read(id, ct).ConfigureAwait(false);
+                if (!Evictable(entry) || LruKey(id, entry) != record.Key) continue; // Stale; the next rebuild removes it.
+                ct.ThrowIfCancellationRequested();
+                var removed = Math.Max(entry.Bytes, await Stored(id, ct).ConfigureAwait(false));
+                await _inner.DeleteAsync(id, CancellationToken.None).ConfigureAwait(false);
+                await _inner.DiscardPartialAsync(id, CancellationToken.None).ConfigureAwait(false);
+                await Save(id, entry with { Bytes = 0 }, ct).ConfigureAwait(false);
+                total -= removed;
+            }
+            if (page.Count < 32) break;
+        }
+        if (total > _hard - additional) return false;
+        // Persist reservation before bytes. Crash between stores can overcount, never undercount a reported write.
+        await Save(hash, current with { Bytes = Math.Max(bytes, accountedCurrent), LastAccessUtc = _time.GetUtcNow() }, ct).ConfigureAwait(false);
+        return true;
+    }
+
+    /// <summary>Measures every entry against the stored bytes: the accounted total, the recorded entry bytes and the oldest eviction candidates.</summary>
+    private async Task<(long Total, long Recorded, List<(string Hash, BlobCacheEntry Entry)> Candidates)> Scan(string? exclude, CancellationToken ct)
+    {
+        long total = 0, recorded = 0, knownStored = 0;
         var candidates = new List<(string Hash, BlobCacheEntry Entry)>();
         string? after = null;
         while (true)
@@ -117,10 +259,11 @@ public sealed partial class ManagedBlobCache : IBlobCacheReplacement
             foreach (var record in page)
             {
                 var id = record.Key[Prefix.Length..]; var entry = Decode(record);
-                var actual = checked((await _inner.SizeAsync(id, ct).ConfigureAwait(false) ?? 0) + await _inner.PartialLengthAsync(id, ct).ConfigureAwait(false));
+                var actual = await Stored(id, ct).ConfigureAwait(false);
                 knownStored = checked(knownStored + actual);
+                recorded = checked(recorded + entry.Bytes);
                 total = checked(total + Math.Max(entry.Bytes, actual));
-                if (id != hash && entry.Owners.Length == 0 && Math.Max(entry.Bytes, actual) > 0) candidates.Add((id, entry));
+                if (id != exclude && entry.Owners.Length == 0 && Math.Max(entry.Bytes, actual) > 0) candidates.Add((id, entry));
             }
             candidates = candidates.OrderBy(e => e.Entry.LastAccessUtc).ThenBy(e => e.Hash, StringComparer.Ordinal).Take(32).ToList();
             if (page.Count < 128) break;
@@ -128,34 +271,50 @@ public sealed partial class ManagedBlobCache : IBlobCacheReplacement
         }
         var stored = await _inventory.GetStoredBytesAsync(ct).ConfigureAwait(false);
         total = checked(total + Math.Max(0, stored - knownStored)); // Unknown legacy/staging bytes are protected capacity.
-        var currentStored = checked((await _inner.SizeAsync(hash, ct).ConfigureAwait(false) ?? 0) + await _inner.PartialLengthAsync(hash, ct).ConfigureAwait(false));
-        var accountedCurrent = Math.Max(currentStored, current.Bytes);
-        var additional = Math.Max(0, bytes - accountedCurrent);
-        if (additional > _hard) throw CapacityExceeded();
-        foreach (var candidate in candidates)
+        return (total, recorded, candidates);
+    }
+
+    private async Task ReserveExact(string hash, long bytes, CancellationToken ct)
+    {
+        while (true)
         {
-            if (total <= _soft - additional) break;
-            ct.ThrowIfCancellationRequested();
-            var removed = Math.Max(candidate.Entry.Bytes, checked((await _inner.SizeAsync(candidate.Hash, ct).ConfigureAwait(false) ?? 0) + await _inner.PartialLengthAsync(candidate.Hash, ct).ConfigureAwait(false)));
-            await _inner.DeleteAsync(candidate.Hash, CancellationToken.None).ConfigureAwait(false);
-            await _inner.DiscardPartialAsync(candidate.Hash, CancellationToken.None).ConfigureAwait(false);
-            await Save(candidate.Hash, candidate.Entry with { Bytes = 0 }, ct).ConfigureAwait(false);
-            total -= removed;
-        }
-        if (total > _hard - additional)
-        {
-            // A bounded candidate page may be insufficient. Rescan after its durable evictions instead of
-            // materializing an unbounded global LRU list. Each successful pass removes at least one nonempty entry.
-            if (candidates.Count > 0) continue;
-            throw CapacityExceeded();
-        }
-        // Persist reservation before bytes. Crash between stores can overcount, never undercount a reported write.
-        await Save(hash, current with { Bytes = Math.Max(bytes, accountedCurrent), LastAccessUtc = _time.GetUtcNow() }, ct).ConfigureAwait(false);
-        return;
+            var current = await Read(hash, ct).ConfigureAwait(false);
+            var (total, recorded, candidates) = await Scan(hash, ct).ConfigureAwait(false);
+            var currentStored = await Stored(hash, ct).ConfigureAwait(false);
+            var accountedCurrent = Math.Max(currentStored, current.Bytes);
+            var additional = Math.Max(0, bytes - accountedCurrent);
+            if (additional > _hard) throw CapacityExceeded();
+            foreach (var candidate in candidates)
+            {
+                if (total <= _soft - additional) break;
+                ct.ThrowIfCancellationRequested();
+                var removed = Math.Max(candidate.Entry.Bytes, await Stored(candidate.Hash, ct).ConfigureAwait(false));
+                await _inner.DeleteAsync(candidate.Hash, CancellationToken.None).ConfigureAwait(false);
+                await _inner.DiscardPartialAsync(candidate.Hash, CancellationToken.None).ConfigureAwait(false);
+                await Save(candidate.Hash, candidate.Entry with { Bytes = 0 }, ct).ConfigureAwait(false);
+                total -= removed;
+                recorded -= candidate.Entry.Bytes;
+            }
+            if (total > _hard - additional)
+            {
+                // A bounded candidate page may be insufficient. Rescan after its durable evictions instead of
+                // materializing an unbounded global LRU list. Each successful pass removes at least one nonempty entry.
+                if (candidates.Count > 0) continue;
+                throw CapacityExceeded();
+            }
+            if (_inner is IPlainBlobCache) await WriteSummary(recorded, total, ct).ConfigureAwait(false);
+            // Persist reservation before bytes. Crash between stores can overcount, never undercount a reported write.
+            await Save(hash, current with { Bytes = Math.Max(bytes, accountedCurrent), LastAccessUtc = _time.GetUtcNow() }, ct).ConfigureAwait(false);
+            return;
         }
     }
+    /// <summary>Import staging untouched this long is treated as left behind by a crash (B6).</summary>
+    public static TimeSpan AbandonedImportAge { get; } = TimeSpan.FromHours(1);
+
     /// <summary>
-    /// Reconciles known bytes after crashes and adopts complete legacy objects without deleting them. Call before enabling
+    /// Reconciles known bytes after crashes and adopts complete legacy objects without deleting them. Also removes import
+    /// staging untouched for <see cref="AbandonedImportAge"/> (B6; in the browser store, on a later reconciliation than the
+    /// one that first found it idle). Call before enabling
     /// writes on an existing cache. Reclaims v2 reader/snapshot pins only after a successful nonblocking lifetime-lock probe.
     /// Unknown/custom/legacy owners and unknown partial files are retained. Repeat later if OS lock cleanup is still pending.
     /// </summary>
@@ -163,6 +322,8 @@ public sealed partial class ManagedBlobCache : IBlobCacheReplacement
     {
         await using var held = await _locks.AcquireAsync("metadata", cancellationToken).ConfigureAwait(false);
         if (_inner is FileBlobCache native) await native.CollectRetiredAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
+        if (_inner is IImportStagingCollector staging)
+            await staging.CollectAbandonedImportsAsync(AbandonedImportAge, cancellationToken: cancellationToken).ConfigureAwait(false);
         var hashes = (await Entries(cancellationToken).ConfigureAwait(false)).Select(e => e.Hash)
             .Concat(await _inner.ListAsync(cancellationToken).ConfigureAwait(false)).Distinct(StringComparer.Ordinal);
         foreach (var hash in hashes)
@@ -187,6 +348,12 @@ public sealed partial class ManagedBlobCache : IBlobCacheReplacement
             // A live operation can have reserved bytes it has not written yet. Never lower that reservation.
             if (owners.Any(o => o.StartsWith("reader-v2/", StringComparison.Ordinal))) bytes = Math.Max(bytes, entry.Bytes);
             await Save(hash, entry with { Bytes = bytes, Owners = recognized ? owners.ToArray() : ["recovered/unknown"] }, cancellationToken).ConfigureAwait(false);
+        }
+        // Rebuild the index and the running total from what is actually stored (B2).
+        if (_inner is IPlainBlobCache)
+        {
+            await RebuildIndex(cancellationToken).ConfigureAwait(false);
+            await Measure(cancellationToken).ConfigureAwait(false);
         }
     }
     /// <inheritdoc />
@@ -233,7 +400,7 @@ public sealed partial class ManagedBlobCache : IBlobCacheReplacement
     private async Task UpdateBytes(string hash, CancellationToken ct)
     {
         var entry = await Read(hash, ct).ConfigureAwait(false);
-        await Save(hash, entry with { Bytes = checked((await _inner.SizeAsync(hash, ct).ConfigureAwait(false) ?? 0) + await _inner.PartialLengthAsync(hash, ct).ConfigureAwait(false)) }, ct).ConfigureAwait(false);
+        await Save(hash, entry with { Bytes = await Stored(hash, ct).ConfigureAwait(false) }, ct).ConfigureAwait(false);
     }
     /// <inheritdoc />
     public async Task DiscardPartialAsync(string sha256, CancellationToken cancellationToken = default)
@@ -385,9 +552,29 @@ public sealed partial class ManagedBlobCache : IBlobCacheReplacement
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
         protected override void Dispose(bool disposing)
         {
-            // A synchronous browser disposal cannot block JS interop. Keep the safe durable pin; use await using to release it.
-            if (disposing && !_disposed) inner.Dispose();
+            // A synchronous disposal cannot block on JS interop or file locks, so the pin and the lifetime lock are released
+            // in the background (B7). Should that fail, the pin stays (the safe side) until owner reconciliation.
+            if (disposing && !_disposed)
+            {
+                _disposed = true;
+                inner.Dispose();
+                _ = ReleaseInBackgroundAsync();
+            }
+
             base.Dispose(disposing);
+        }
+
+        private async Task ReleaseInBackgroundAsync()
+        {
+            try
+            {
+                await Task.Yield();
+                await release().ConfigureAwait(false);
+            }
+            catch (Exception error) when (error is not OutOfMemoryException)
+            {
+                // Retained pin: the content stays protected until reconciliation removes the abandoned reader owner.
+            }
         }
         public override async ValueTask DisposeAsync()
         {
@@ -401,4 +588,5 @@ public sealed partial class ManagedBlobCache : IBlobCacheReplacement
 }
 
 [JsonSerializable(typeof(BlobCacheEntry))]
+[JsonSerializable(typeof(BlobCacheSummary))]
 internal partial class CacheJson : JsonSerializerContext;

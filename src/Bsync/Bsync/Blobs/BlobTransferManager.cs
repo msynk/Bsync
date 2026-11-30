@@ -53,6 +53,16 @@ public sealed record BlobTransferJob(int SchemaVersion, string Sha256, long Size
 {
     /// <summary>Initial enqueue time. Null for older schema-1 records whose original age is unknown.</summary>
     public DateTimeOffset? CreatedUtc { get; init; }
+
+    /// <summary>When the job became complete or canceled; null while it is not terminal, and for older records.</summary>
+    public DateTimeOffset? FinishedUtc { get; init; }
+
+    /// <summary>
+    /// Whether a finished download keeps its content pinned (B4). Otherwise the pin is released on completion and the
+    /// content stays in the cache only until capacity needs the space, unless another owner (a package, a pending
+    /// document) pins it.
+    /// </summary>
+    public bool KeepOffline { get; init; }
 }
 
 /// <summary>Outcome of one bounded drain. Remaining work includes paused/failed jobs requiring host action.</summary>
@@ -80,6 +90,19 @@ public sealed class BlobTransferManagerOptions
     public TimeSpan RetryDelay { get; init; } = TimeSpan.FromSeconds(2);
     /// <summary>Time source for deterministic scheduling tests.</summary>
     public TimeProvider TimeProvider { get; init; } = TimeProvider.System;
+    /// <summary>
+    /// How long complete or canceled jobs are kept before a drain removes them with <see cref="BlobTransferManager.ReleaseTerminalAsync"/>
+    /// (B4); at most 32 per drain. Removing a job releases its pin, never the content. Default seven days;
+    /// <see cref="Timeout.InfiniteTimeSpan"/> keeps them until released explicitly.
+    /// </summary>
+    public TimeSpan TerminalJobRetention { get; init; } = TimeSpan.FromDays(7);
+    /// <summary>
+    /// How long a completed upload counts as confirmed by the server for <see cref="BlobTransferManager.EnsureUploadsAsync"/>
+    /// (B8). Within it, ReadyToPush trusts the earlier confirmation instead of asking the server again; afterwards it
+    /// re-confirms, since the server may have collected an upload no document referenced. Keep it well below the server's
+    /// collection grace period. Default ten minutes; <see cref="TimeSpan.Zero"/> confirms on every call.
+    /// </summary>
+    public TimeSpan UploadConfirmationValidity { get; init; } = TimeSpan.FromMinutes(10);
 }
 
 /// <summary>
@@ -111,7 +134,9 @@ public sealed partial class BlobTransferManager
         _transfer = transfer;
         _options = options ?? new();
         if (_options.Concurrency is < 1 or > 16 || _options.ScanLimit is < 1 or > 10000
-            || _options.AttemptBudget <= TimeSpan.Zero || _options.RetryDelay <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(options));
+            || _options.AttemptBudget <= TimeSpan.Zero || _options.RetryDelay <= TimeSpan.Zero
+            || (_options.TerminalJobRetention <= TimeSpan.Zero && _options.TerminalJobRetention != Timeout.InfiniteTimeSpan)
+            || _options.UploadConfirmationValidity < TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(options));
         var endpoint = transfer.Endpoint;
         if (endpoint.Scheme is not ("http" or "https") || endpoint.UserInfo.Length != 0 || endpoint.Query.Length != 0 || endpoint.Fragment.Length != 0)
             throw new ArgumentException("Blob endpoint must be an HTTP(S) route without embedded credentials, query or fragment.", nameof(transfer));
@@ -150,6 +175,8 @@ public sealed partial class BlobTransferManager
             {
                 var job = Decode(record);
                 if (job.State != BlobTransferState.Complete) break; // Never override a concurrent pause/cancel/failure.
+                // Confirmed recently enough (B8): trust it rather than asking the server on every ReadyToPush.
+                if (job.FinishedUtc is { } confirmed && _options.TimeProvider.GetUtcNow() - confirmed < _options.UploadConfirmationValidity) break;
                 if (await _store.TryWriteAsync([new(key, record.Revision, Encode(job with { State = BlobTransferState.Queued, NextAttemptUtc = null, ErrorCode = null }))], cancellationToken: cancellationToken).ConfigureAwait(false))
                 { Notify(); break; }
             }
@@ -177,8 +204,12 @@ public sealed partial class BlobTransferManager
         return job;
     }
 
-    /// <summary>Queues/deduplicates an exact endpoint/hash/direction job. Existing terminal jobs remain terminal until explicitly resumed.</summary>
-    public async Task<BlobTransferJob> EnqueueAsync(string sha256, long size, BlobTransferDirection direction, int priority = 0, CancellationToken cancellationToken = default)
+    /// <summary>
+    /// Queues/deduplicates an exact endpoint/hash/direction job. Existing terminal jobs remain terminal until explicitly
+    /// resumed. With <paramref name="keepOffline"/>, a download keeps its content pinned after it finished (B4); asking for
+    /// it again on an existing job turns it on.
+    /// </summary>
+    public async Task<BlobTransferJob> EnqueueAsync(string sha256, long size, BlobTransferDirection direction, int priority = 0, CancellationToken cancellationToken = default, bool keepOffline = false)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(size);
         var key = Key(sha256, direction);
@@ -192,10 +223,14 @@ public sealed partial class BlobTransferManager
             {
                 var job = Decode(existing);
                 if (job.Size != size) throw new ArgumentException("The same content identity was queued with a different length.", nameof(size));
-                return job;
+                if (!keepOffline || job.KeepOffline) return job;
+                var kept = job with { KeepOffline = true };
+                if (_cache is ManagedBlobCache keeping) await keeping.PinAsync(sha256, key, cancellationToken).ConfigureAwait(false);
+                if (await _store.TryWriteAsync([new(key, existing.Revision, Encode(kept))], cancellationToken: cancellationToken).ConfigureAwait(false)) { Notify(); return kept; }
+                continue;
             }
             var created = new BlobTransferJob(1, sha256, size, direction, BlobTransferState.Queued, priority, 0, null, null)
-                { CreatedUtc = _options.TimeProvider.GetUtcNow() };
+                { CreatedUtc = _options.TimeProvider.GetUtcNow(), KeepOffline = keepOffline };
             if (_cache is ManagedBlobCache managed) await managed.PinAsync(sha256, key, cancellationToken).ConfigureAwait(false);
             if (await _store.TryWriteAsync([new(key, null, Encode(created))], cancellationToken: cancellationToken).ConfigureAwait(false)) { Notify(); return created; }
         }
@@ -281,7 +316,8 @@ public sealed partial class BlobTransferManager
         while (await _store.ReadAsync(key, cancellationToken).ConfigureAwait(false) is { } record)
         {
             var job = Decode(record);
-            if (await _store.TryWriteAsync([new(key, record.Revision, Encode(job with { State = state, NextAttemptUtc = null, ErrorCode = null }))], cancellationToken: cancellationToken).ConfigureAwait(false))
+            var finished = state == BlobTransferState.Canceled ? _options.TimeProvider.GetUtcNow() : (DateTimeOffset?)null;
+            if (await _store.TryWriteAsync([new(key, record.Revision, Encode(job with { State = state, NextAttemptUtc = null, ErrorCode = null, FinishedUtc = finished }))], cancellationToken: cancellationToken).ConfigureAwait(false))
             {
                 lock (_running) if (_running.TryGetValue(key, out var running)) running.Cancel();
                 Notify();
@@ -332,10 +368,15 @@ public sealed partial class BlobTransferManager
                 try { await slots.WaitAsync(stopping.Token).ConfigureAwait(false); }
                 catch (OperationCanceledException) { return; }
                 try { if (await RunAsync(item.Record, item.Job, lease.Fence, stopping.Token).ConfigureAwait(false)) Interlocked.Increment(ref completed); }
+                catch (Exception error) when (error is not OperationCanceledException)
+                {
+                    // A fault around a job (its lock, its state write) leaves it for the next drain; the others continue (B5).
+                }
                 finally { slots.Release(); }
             });
             await Task.WhenAll(tasks).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
+            await PruneAsync(records, stopping.Token).ConfigureAwait(false);
             // Scan the same bounded window again; if a full window was read there may also be work beyond it.
             var remaining = !exhausted || startedAfter is not null;
             foreach (var record in records)
@@ -357,9 +398,12 @@ public sealed partial class BlobTransferManager
         lock (_running) _running[record.Key] = token;
         try
         {
-            await using var contentLock = _cache is ManagedBlobCache managed
+            var managed = _cache as ManagedBlobCache;
+            await using var contentLock = managed is not null
                 ? await managed.AcquireTransferAsync(job.Sha256, token.Token).ConfigureAwait(false) : null;
-            job = job with { State = BlobTransferState.Running, Attempts = job.Attempts + 1, ErrorCode = null };
+            // A download finished earlier released its pin (B4); a resumed one holds it again while it runs.
+            if (managed is not null && job.Direction == BlobTransferDirection.Download) await managed.PinAsync(job.Sha256, record.Key, token.Token).ConfigureAwait(false);
+            job = job with { State = BlobTransferState.Running, Attempts = job.Attempts + 1, ErrorCode = null, FinishedUtc = null };
             _ = attempt.Remaining;
             if (!await _store.TryWriteAsync([new(record.Key, record.Revision, Encode(job))], fence, token.Token).ConfigureAwait(false)) return false;
             record = (await _store.ReadAsync(record.Key, token.Token).ConfigureAwait(false))!;
@@ -379,12 +423,14 @@ public sealed partial class BlobTransferManager
                 }
                 _ = attempt.Remaining;
                 token.Token.ThrowIfCancellationRequested();
-                job = job with { State = BlobTransferState.Complete, NextAttemptUtc = null };
+                job = job with { State = BlobTransferState.Complete, NextAttemptUtc = null, FinishedUtc = _options.TimeProvider.GetUtcNow() };
             }
             catch (OperationCanceledException) { job = job with { State = BlobTransferState.Queued, ErrorCode = "interrupted", NextAttemptUtc = null }; }
             catch (BlobVerificationException error) { job = job with { State = BlobTransferState.Failed, ErrorCode = error.Code }; }
             catch (BlobCapacityException) { job = job with { State = BlobTransferState.Failed, ErrorCode = "capacity-required" }; }
-            catch (ReplicaKeyUnavailableException error) { job = job with { State = BlobTransferState.Failed, ErrorCode = error.Locked ? "key-locked" : "key-unavailable" }; }
+            // A locked key opens again later (device unlocked, user signed in): retry with backoff instead of failing (B5).
+            catch (ReplicaKeyUnavailableException error) when (error.Locked) { job = Deferred(job, "key-locked"); }
+            catch (ReplicaKeyUnavailableException) { job = job with { State = BlobTransferState.Failed, ErrorCode = "key-unavailable" }; }
             catch (CryptographicException) { job = job with { State = BlobTransferState.Failed, ErrorCode = "authentication-failed" }; }
             catch (BlobCorruptedException) { job = job with { State = BlobTransferState.Failed, ErrorCode = "hash-or-length-mismatch" }; }
             catch (InvalidDataException) { job = job with { State = BlobTransferState.Failed, ErrorCode = "invalid-transfer-data" }; }
@@ -393,16 +439,96 @@ public sealed partial class BlobTransferManager
             { job = job with { State = BlobTransferState.WaitingForCredentials, ErrorCode = "credentials-required" }; }
             catch (HttpRequestException error) when (error.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.RequestEntityTooLarge)
             { job = job with { State = BlobTransferState.Failed, ErrorCode = error.StatusCode == HttpStatusCode.NotFound ? "not-found" : "too-large" }; }
-            catch (Exception error) when (error is HttpRequestException or IOException)
-            { job = job with { State = BlobTransferState.WaitingForConnectivity, ErrorCode = "unavailable", NextAttemptUtc = _options.TimeProvider.GetUtcNow() + _options.RetryDelay * Math.Min(128, Math.Pow(2, Math.Min(job.Attempts - 1, 7))) }; }
+            catch (Exception error) when (error is HttpRequestException or IOException) { job = Deferred(job, "unavailable"); }
+            // Anything else is recorded on this job (B5): never left Running, never stopping the drain. A few retries cover
+            // transient faults; a persistent one needs a host decision.
+            catch (Exception) when (job.Attempts < UnexpectedRetries) { job = Deferred(job, "unexpected-error"); }
+            catch (Exception) { job = job with { State = BlobTransferState.Failed, ErrorCode = "unexpected-error" }; }
             await ReconcileRepairAsync(job, fence).ConfigureAwait(false);
             // A concurrent pause/cancel/resume changes the revision and wins over this worker's completion.
             var saved = await _store.TryWriteAsync([new(record.Key, record.Revision, Encode(job))], fence, CancellationToken.None).ConfigureAwait(false);
+            if (saved && managed is not null && job is { State: BlobTransferState.Complete, Direction: BlobTransferDirection.Download, KeepOffline: false })
+            {
+                // B4: the content is verified and stays until capacity needs it; owners that must keep it pin it themselves.
+                await managed.UnpinAsync(job.Sha256, record.Key, CancellationToken.None).ConfigureAwait(false);
+            }
             if (saved) Notify();
             return saved && job.State == BlobTransferState.Complete;
         }
         catch (OperationCanceledException) { return false; }
         finally { lock (_running) _running.Remove(record.Key); }
+    }
+
+    private const int UnexpectedRetries = 5;
+
+    private BlobTransferJob Deferred(BlobTransferJob job, string code) => job with
+    {
+        State = BlobTransferState.WaitingForConnectivity,
+        ErrorCode = code,
+        NextAttemptUtc = _options.TimeProvider.GetUtcNow() + _options.RetryDelay * Math.Min(128, Math.Pow(2, Math.Min(job.Attempts - 1, 7))),
+    };
+
+    /// <summary>
+    /// Lists at most <paramref name="limit"/> jobs (1..1000), optionally only those in <paramref name="state"/>, in key order
+    /// (B5). Reads at most the options' scan limit of job records.
+    /// </summary>
+    public async Task<IReadOnlyList<BlobTransferJob>> ListAsync(BlobTransferState? state = null, int limit = 100, CancellationToken cancellationToken = default)
+    {
+        if (limit is < 1 or > 1000) throw new ArgumentOutOfRangeException(nameof(limit));
+        var found = new List<BlobTransferJob>();
+        string? after = null;
+        var scanned = 0;
+        while (found.Count < limit && scanned < _options.ScanLimit)
+        {
+            var page = await _store.ReadPageAsync(_prefix, after, Math.Min(256, _options.ScanLimit - scanned), cancellationToken).ConfigureAwait(false);
+            if (page.Count == 0) break;
+            scanned += page.Count;
+            after = page[^1].Key;
+            foreach (var record in page)
+            {
+                var job = Decode(record);
+                if (state is null || job.State == state)
+                {
+                    found.Add(job);
+                    if (found.Count == limit) break;
+                }
+            }
+        }
+
+        return found;
+    }
+
+    /// <summary>
+    /// After the host restored credentials, resumes every job waiting for them, at most <paramref name="limit"/> (B5).
+    /// Returns how many resumed; concurrent pauses and cancellations are preserved.
+    /// </summary>
+    public async Task<int> ResumeCredentialWaitsAsync(int limit = 1000, CancellationToken cancellationToken = default)
+    {
+        var resumed = 0;
+        foreach (var job in await ListAsync(BlobTransferState.WaitingForCredentials, limit, cancellationToken).ConfigureAwait(false))
+        {
+            if (await ResumeCredentialWaitAsync(job.Sha256, job.Direction, cancellationToken).ConfigureAwait(false)) resumed++;
+        }
+
+        return resumed;
+    }
+
+    /// <summary>Releases at most 32 finished jobs of the scanned window older than the retention (B4).</summary>
+    private async Task PruneAsync(List<OrchestrationRecord> scanned, CancellationToken cancellationToken)
+    {
+        if (_options.TerminalJobRetention == Timeout.InfiniteTimeSpan) return;
+        var horizon = _options.TimeProvider.GetUtcNow() - _options.TerminalJobRetention;
+        var pruned = 0;
+        foreach (var record in scanned)
+        {
+            if (pruned == 32) return;
+            var job = Decode(record);
+            if (job.State is BlobTransferState.Complete or BlobTransferState.Canceled && job.FinishedUtc is { } finished && finished < horizon
+                && await ReleaseTerminalAsync(job.Sha256, job.Direction, cancellationToken).ConfigureAwait(false))
+            {
+                pruned++;
+            }
+        }
     }
 
     private void Notify()

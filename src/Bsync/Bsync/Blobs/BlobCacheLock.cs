@@ -40,7 +40,9 @@ public sealed class FileBlobCacheLock : IBlobCacheLock
         ValidateName(name); cancellationToken.ThrowIfCancellationRequested();
         try { return ValueTask.FromResult<IAsyncDisposable?>(new FileStream(Path.Combine(_directory, name + ".lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None,
             4096, name.StartsWith("lifetime-", StringComparison.Ordinal) ? FileOptions.DeleteOnClose : FileOptions.None)); }
-        catch (IOException error) when ((error.HResult & 0xffff) is 32 or 33 or 11)
+        // Lock held elsewhere: Windows sharing/lock violation (32, 33); EWOULDBLOCK is 11 on Linux and Android, 35 on Apple
+        // platforms (B10, not yet verified on a device).
+        catch (IOException error) when ((error.HResult & 0xffff) is 32 or 33 or 11 or 35)
         { return ValueTask.FromResult<IAsyncDisposable?>(null); }
     }
     /// <summary>Validates a portable lock name.</summary>

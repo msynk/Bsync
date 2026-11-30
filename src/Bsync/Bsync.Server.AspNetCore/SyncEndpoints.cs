@@ -52,6 +52,73 @@ public static class SyncEndpoints
     private static readonly Counter<long> Operations = ServerMeter.CreateCounter<long>(
         "bsync.server.push.operations", "{operation}", "Push operations decided, by collection and outcome.");
 
+    /// <summary>The name of the server-side <see cref="ActivitySource"/>: one activity per pull, push and pull-batch part (O1).</summary>
+    public const string ActivitySourceName = "Bsync.Server";
+
+    internal static readonly ActivitySource Activities = new(ActivitySourceName, typeof(SyncEndpoints).Assembly.GetName().Version?.ToString());
+
+    private static readonly Histogram<double> Duration = ServerMeter.CreateHistogram(
+        "bsync.server.request.duration", "s", "Pull, push and pull-batch durations, by collection, endpoint and result (O1).",
+        advice: new InstrumentAdvice<double> { HistogramBucketBoundaries = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30] });
+
+    private static readonly UpDownCounter<long> HintSubscribers = ServerMeter.CreateUpDownCounter<long>(
+        "bsync.server.hints.subscribers", "{subscriber}", "Open hint streams, by collection (* for a group's multiplexed stream) (O1).");
+
+    /// <summary>The result one observed request reported through <see cref="Site.Count"/>.</summary>
+    private sealed class Observation
+    {
+        public string? Result;
+    }
+
+    private static readonly AsyncLocal<Observation?> CurrentObservation = new();
+
+    /// <summary>
+    /// Runs one request (or one part of a pull batch) under an activity and records its duration with the result it counted.
+    /// The observation is scoped to this call's async flow, so parts started by a batch report their own results.
+    /// </summary>
+    private static async Task<T> ObserveAsync<T>(Site site, Func<Task<T>> handler)
+    {
+        var observation = new Observation();
+        CurrentObservation.Value = observation;
+        using var activity = Activities.StartActivity("bsync " + site.Endpoint, ActivityKind.Internal);
+        activity?.SetTag("bsync.collection", site.Collection);
+        activity?.SetTag("bsync.endpoint", site.Endpoint);
+        var started = Stopwatch.GetTimestamp();
+        try
+        {
+            return await handler().ConfigureAwait(false);
+        }
+        finally
+        {
+            var result = observation.Result ?? "canceled";
+            if (activity is not null)
+            {
+                activity.SetTag("bsync.result", result);
+                if (result != Ok)
+                {
+                    activity.SetStatus(ActivityStatusCode.Error, result);
+                }
+            }
+
+            if (Duration.Enabled)
+            {
+                Duration.Record(Stopwatch.GetElapsedTime(started).TotalSeconds, new TagList
+                {
+                    { "bsync.collection", site.Collection },
+                    { "bsync.endpoint", site.Endpoint },
+                    { "bsync.result", result },
+                });
+            }
+        }
+    }
+
+    private static Task ObserveAsync(Site site, Func<Task> handler) =>
+        ObserveAsync<bool>(site, async () =>
+        {
+            await handler().ConfigureAwait(false);
+            return true;
+        });
+
     /// <summary>Maps pull and push endpoints for <paramref name="collection"/> backed by <paramref name="authority"/>.</summary>
     /// <returns>The route group, for adding authorization, CORS or rate limiting.</returns>
     public static RouteGroupBuilder MapSyncCollection<TDocument>(
@@ -148,11 +215,11 @@ public static class SyncEndpoints
         var group = endpoints.MapGroup($"{prefix.Trim('/')}/collections/{collection}");
         var pullSite = new Site(collection, "pull", logger);
         var pushSite = new Site(collection, "push", logger);
-        group.MapPost("pull", (RequestDelegate)(context => HandleAsync(context, pullSite, options, json.PullRequest, json.PullResult, pull, validatePull, null)));
+        group.MapPost("pull", (RequestDelegate)(context => ObserveAsync(pullSite, () => HandleAsync(context, pullSite, options, json.PullRequest, json.PullResult, pull, validatePull, null))));
         if (batch is not null)
         {
             // The same pull, as one part of a group's batch: same validation, same features and audit, same error codes.
-            batch[collection] = async (context, element, cancellationToken) =>
+            batch[collection] = (context, element, cancellationToken) => ObserveAsync(pullSite, async () =>
             {
                 PullRequest request;
                 try
@@ -192,10 +259,10 @@ public static class SyncEndpoints
                     ServerLog.AuthorityFailed(pullSite.Logger, collection, "pull", error);
                     return BatchPart.Problem(pullSite, StatusCodes.Status503ServiceUnavailable, SyncErrorCodes.Unavailable, "The server could not process the request; try again later.");
                 }
-            };
+            });
         }
 
-        group.MapPost("push", (RequestDelegate)(context => HandleAsync(context, pushSite, options, json.PushRequest, json.PushResult, push, validatePush, countOutcomes)));
+        group.MapPost("push", (RequestDelegate)(context => ObserveAsync(pushSite, () => HandleAsync(context, pushSite, options, json.PushRequest, json.PushResult, push, validatePush, countOutcomes))));
         if (authority is ISyncCommitNotifier notifier)
         {
             var hintsSite = new Site(collection, "hints", logger);
@@ -230,7 +297,7 @@ public static class SyncEndpoints
         group.MapGet("hints", (RequestDelegate)(context => MultiplexedHintsAsync(context, site, options, notifiers)));
         var batchSite = new Site("*", "pull-batch", logger);
         var pulls = builder.Pulls;
-        group.MapPost("pull", (RequestDelegate)(context => PullBatchAsync(context, batchSite, options, pulls)));
+        group.MapPost("pull", (RequestDelegate)(context => ObserveAsync(batchSite, () => PullBatchAsync(context, batchSite, options, pulls))));
         return group;
     }
 
@@ -242,6 +309,11 @@ public static class SyncEndpoints
     {
         public void Count(string result)
         {
+            if (CurrentObservation.Value is { } observation)
+            {
+                observation.Result = result;
+            }
+
             if (Requests.Enabled)
             {
                 Requests.Add(1, new TagList
@@ -278,6 +350,7 @@ public static class SyncEndpoints
         }
 
         notifier.Committed += OnCommitted;
+        HintSubscribers.Add(1, new KeyValuePair<string, object?>("bsync.collection", site.Collection));
         try
         {
             http.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
@@ -313,6 +386,7 @@ public static class SyncEndpoints
         finally
         {
             notifier.Committed -= OnCommitted;
+            HintSubscribers.Add(-1, new KeyValuePair<string, object?>("bsync.collection", site.Collection));
         }
     }
 
@@ -351,6 +425,7 @@ public static class SyncEndpoints
             handlers.Add((notifiers[collection], handler));
         }
 
+        HintSubscribers.Add(1, new KeyValuePair<string, object?>("bsync.collection", site.Collection));
         try
         {
             http.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
@@ -404,6 +479,8 @@ public static class SyncEndpoints
             {
                 notifier.Committed -= handler;
             }
+
+            HintSubscribers.Add(-1, new KeyValuePair<string, object?>("bsync.collection", site.Collection));
         }
     }
 

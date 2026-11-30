@@ -122,7 +122,8 @@ public sealed class BlobRouteTests : IDisposable
         public ValueTask DisposeAsync() => app.DisposeAsync();
     }
 
-    private async Task<Host> StartAsync(bool presign = false, long maxSize = 200L * 1024 * 1024, bool requireProtocolHeader = false)
+    private async Task<Host> StartAsync(bool presign = false, long maxSize = 200L * 1024 * 1024, bool requireProtocolHeader = false,
+        Func<SyncCallContext, string, long, CancellationToken, ValueTask<bool>>? quota = null)
     {
         var builder = WebApplication.CreateSlimBuilder();
         builder.WebHost.UseTestServer();
@@ -140,7 +141,7 @@ public sealed class BlobRouteTests : IDisposable
                 store,
                 access,
                 new SyncEndpointOptions { SupportedSchemas = new HashSet<string>(["blobs-v1"]), ResolveScope = http => http.User.FindFirst("tenant")?.Value },
-                new SyncBlobEndpointOptions { MaxSize = maxSize, RequireProtocolHeader = requireProtocolHeader })
+                new SyncBlobEndpointOptions { MaxSize = maxSize, RequireProtocolHeader = requireProtocolHeader, AuthorizeUploadAsync = quota })
             .RequireAuthorization();
         app.MapPut("/direct/{upload}", (RequestDelegate)(async http =>
         {
@@ -245,6 +246,55 @@ public sealed class BlobRouteTests : IDisposable
         Assert.Equal(HttpStatusCode.OK, finish.StatusCode);
         Assert.False(status.RootElement.GetProperty("complete").GetBoolean());
         Assert.Equal(0, status.RootElement.GetProperty("received").GetInt64());
+    }
+
+    [Fact(DisplayName = "B9: an upload the application's quota refuses is answered 413 blob-quota-exceeded at start")]
+    public async Task QuotaRefusesAtStart()
+    {
+        await using var host = await StartAsync(quota: (caller, _, size, _) => ValueTask.FromResult(caller.Scope != "team-1" || size <= 1000));
+        var (cache, small) = await CachedAsync("quota", Content(800, 40));
+        var (_, large) = await CachedAsync("quota", Content(1200, 41));
+
+        Assert.Equal(800L, await new HttpBlobTransfer(host.Client("team-1"), new() { DirectUploads = false }).UploadAsync(cache, small));
+        using var refused = await host.Client("team-1").PostAsync($"sync/blobs/{large}/uploads?size=1200", null);
+        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, refused.StatusCode);
+        Assert.Contains("blob-quota-exceeded", await refused.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        Assert.Equal(1200L, await new HttpBlobTransfer(host.Client("team-2"), new() { DirectUploads = false }).UploadAsync(cache, large));
+    }
+
+    [Fact(DisplayName = "B9: the quota is asked again at finish with the size actually received")]
+    public async Task QuotaRefusesAtFinish()
+    {
+        var asked = new List<long>();
+        await using var host = await StartAsync(presign: true, quota: (_, _, size, _) =>
+        {
+            lock (asked) asked.Add(size);
+            return ValueTask.FromResult(asked.Count == 1); // allowed to start, refused at finish
+        });
+        var (cache, sha256) = await CachedAsync("quota-finish", Content(900, 42));
+
+        await Assert.ThrowsAnyAsync<HttpRequestException>(() => new HttpBlobTransfer(host.Client("team-1"), new() { DirectClient = host.Anonymous() }).UploadAsync(cache, sha256));
+
+        Assert.Equal([900L, 900L], asked);
+        Assert.Equal(0, host.Access.Recorded);
+        Assert.Equal(0, ObjectCount(_root));
+    }
+
+    [Fact(DisplayName = "B9: two store instances on one directory (two server processes) serialize appends to one upload")]
+    public async Task StoresShareUploadLocks()
+    {
+        var directory = Path.Combine(_root, "shared");
+        var first = new FileSystemBlobStore(directory);
+        var second = new FileSystemBlobStore(directory);
+        var upload = FileSystemBlobStore.UploadKey("team-1", new string('c', 64));
+        var chunk = Content(4096, 43);
+
+        var results = await Task.WhenAll(Enumerable.Range(0, 16).Select(i => Task.Run(() =>
+            (i % 2 == 0 ? first : second).AppendAsync(upload, 0, new MemoryStream(chunk), long.MaxValue))));
+
+        Assert.Single(results, r => r == 4096); // exactly one append at offset 0 wins; the others see the new offset
+        Assert.All(results.Where(r => r != 4096), r => Assert.Null(r));
+        Assert.Equal(4096, await first.GetReceivedAsync(upload));
     }
 
     [Fact(DisplayName = "A12: a Bsync-Protocol header with another version is refused with upgrade-required")]
@@ -442,6 +492,22 @@ public sealed class BlobRouteTests : IDisposable
         Assert.Equal(1, ObjectCount(_root));
         Assert.Equal(2, host.Access.Recorded);
         Assert.NotNull(refused);
+    }
+
+    [Fact(DisplayName = "B3: content above MaxDirectUploadBytes goes in resumable chunks even when the store presigns uploads")]
+    public async Task LargeUploadsAreChunked()
+    {
+        await using var host = await StartAsync(presign: true);
+        var (alice, small) = await CachedAsync("alice-small", Content(4000, 20));
+        var (_, large) = await CachedAsync("alice-small", Content(9000, 21));
+        var options = new HttpBlobTransferOptions { ChunkSize = 1024, DirectClient = host.Anonymous(), MaxDirectUploadBytes = 5000 };
+
+        Assert.Equal(4000L, await new HttpBlobTransfer(host.Client("team-1"), options).UploadAsync(alice, small));
+        Assert.Equal(1, host.DirectPuts);
+        Assert.Equal(9000L, await new HttpBlobTransfer(host.Client("team-1"), options).UploadAsync(alice, large));
+
+        Assert.Equal(1, host.DirectPuts); // the large one went through the server, resumable chunk by chunk
+        Assert.Equal(2, ObjectCount(_root));
     }
 
     [Fact(DisplayName = "F1: the collector removes unreferenced content older than the grace period and abandoned partial uploads")]

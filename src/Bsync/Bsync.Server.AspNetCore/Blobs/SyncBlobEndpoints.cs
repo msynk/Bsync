@@ -30,6 +30,14 @@ public sealed class SyncBlobEndpointOptions
     /// A header with another value is always refused with <c>upgrade-required</c>.
     /// </summary>
     public bool RequireProtocolHeader { get; init; }
+
+    /// <summary>
+    /// Decides whether the caller's scope may store <c>size</c> more bytes of the content (B9), for example against a
+    /// per-tenant quota kept in the application's tables. Asked when an upload starts and again at finish (a presigned
+    /// upload's real size is known only then); a refusal answers <c>413 blob-quota-exceeded</c> and keeps nothing.
+    /// Content the scope already holds is never asked about. Default: no quota.
+    /// </summary>
+    public Func<SyncCallContext, string, long, CancellationToken, ValueTask<bool>>? AuthorizeUploadAsync { get; init; }
 }
 
 /// <summary>
@@ -88,14 +96,19 @@ public static class SyncBlobEndpoints
                 return;
             }
 
-            Requests.Add(1, Tag("start"), Ok);
             var sha256 = Sha(http);
             if (await access.HoldsAsync(caller, sha256, http.RequestAborted))
             {
+                Requests.Add(1, Tag("start"), Ok);
                 await StatusAsync(http, StatusCodes.Status200OK, size, complete: true);
+            }
+            else if (blobOptions.AuthorizeUploadAsync is { } quota && !await quota(caller, sha256, size, http.RequestAborted))
+            {
+                await RefuseAsync(http, "start", StatusCodes.Status413PayloadTooLarge, QuotaExceeded);
             }
             else
             {
+                Requests.Add(1, Tag("start"), Ok);
                 var upload = FileSystemBlobStore.UploadKey(caller.Scope, sha256);
                 var received = await store.GetReceivedAsync(upload, http.RequestAborted);
                 var direct = received == 0 ? await store.PresignWriteAsync(upload, size, blobOptions.PresignedWriteValidity, http.RequestAborted) : null;
@@ -178,6 +191,12 @@ public static class SyncBlobEndpoints
                 return;
             }
 
+            if (blobOptions.AuthorizeUploadAsync is { } quota && !await quota(caller, sha256, size, http.RequestAborted))
+            {
+                await RefuseAsync(http, "finish", StatusCodes.Status413PayloadTooLarge, QuotaExceeded);
+                return;
+            }
+
             if (!await store.CompleteAsync(upload, sha256, http.RequestAborted))
             {
                 await RefuseAsync(http, "finish", StatusCodes.Status422UnprocessableEntity, BlobCodes.HashMismatch);
@@ -248,6 +267,9 @@ public static class SyncBlobEndpoints
     }
 
     private static readonly KeyValuePair<string, object?> Ok = Result("ok");
+
+    /// <summary>The problem code of an upload the application's quota refused (B9).</summary>
+    private const string QuotaExceeded = "blob-quota-exceeded";
 
     /// <summary>The SHA-256 of empty content.</summary>
     private const string EmptySha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";

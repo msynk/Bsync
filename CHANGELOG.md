@@ -35,6 +35,60 @@ User-visible changes per release. Pre-1.0: a minor release may break, a patch re
 - **Encrypting in place is crash-safe (A11):** `SqliteEncryption.EncryptAsync` folds and deletes the plain write-ahead log
   before replacing the file (a kill can no longer leave an encrypted database beside a plain log) and closes only that
   file's pooled connections instead of every pool in the process. New SQLCipher process-kill tests.
+- **Browser lease (A7):** cancelling `IndexedDbReplicaLease.TryAcquireAsync` no longer leaks a lock the browser granted
+  meanwhile (it is released before `OperationCanceledException`), and a refused Web Locks request fails as `unavailable`
+  instead of never completing.
+- **Encrypted IndexedDB (A8):** a plain value in an encrypted replica is refused (`key`) instead of being read, so a forged
+  value can no longer bypass the record and field binding. Opening a plain replica, or one encrypted before 0.6.0, with a
+  key seals every plain value in place first. **Breaking (binary):** `AddBrowserSyncCollection` gains an optional
+  `encryptionKey` parameter; recompile callers.
+- **IndexedDB key rotation (A15):** `IndexedDbEncryption.RotateKeyAsync(js, database, currentKey, newKey)` re-encrypts
+  every document page by page. An interrupted rotation blocks normal opens until it runs again with the same keys and
+  resumes; stores opened before the rotation can no longer write (`key`) and must reopen with the new key.
+- **Downloads append whole chunks (B1):** `HttpBlobTransfer` reads until a full `ChunkSize` arrived before appending,
+  instead of one append (and one durable write) per socket read; bytes received before a failure are still kept.
+- **Large direct uploads are resumable (B3):** content above `HttpBlobTransferOptions.MaxDirectUploadBytes` (default
+  8 MiB) is uploaded in chunks through the server instead of one presigned `PUT` that restarted from zero whenever the
+  transfer manager's attempt budget interrupted it.
+- **Finished downloads release their pin (B4):** a completed download job no longer keeps its content pinned unless it
+  was queued with `EnqueueAsync(..., keepOffline: true)`; `ReconcilePinsAsync` does not pin it again; drains remove
+  complete and canceled jobs older than `BlobTransferManagerOptions.TerminalJobRetention` (default seven days). New
+  `BlobTransferJob.FinishedUtc` and `KeepOffline`. **Behavior change:** code that relied on a finished download staying
+  pinned must pass `keepOffline: true` or pin the content itself.
+- **Transfer jobs recover by themselves (B5):** a locked key defers a job with backoff (`WaitingForConnectivity`,
+  `key-locked`) instead of failing it for good; an unexpected exception is recorded on its job (`unexpected-error`,
+  retried with backoff, failed after five attempts) instead of leaving it `Running` and making `DrainAsync` throw. New
+  `BlobTransferManager.ListAsync(state)` and `ResumeCredentialWaitsAsync()` (call it after the host renewed credentials).
+- **Server tracing and latency (O1, endpoint part):** the `Bsync.Server` activity source (`SyncEndpoints.ActivitySourceName`)
+  traces every pull, push, pull batch and batch part; `bsync.server.request.duration` records their latency with the
+  result, and `bsync.server.hints.subscribers` counts open hint streams. Authority-level measurements (feed-lock wait,
+  replication lag) are still open.
+- **Cache writes no longer scan the cache (B2):** over a plain store (`FileBlobCache`, `BrowserBlobStore`),
+  `ManagedBlobCache` reserves capacity from a running total kept in the same atomic metadata write as each entry, and
+  evicts through an LRU index of unpinned content, instead of reading every entry, sizing every object and walking the
+  directory on each append. Bytes outside any entry (legacy files, staging, replaced content) are measured again after
+  `MeasurementInterval` (default five minutes) and before any refusal. The first reservation after upgrading, and every
+  `ReconcileAsync`, builds the index (`cache-index/` metadata records). Encrypted and chunked inner caches keep the full
+  measurement. `EncryptedBlobCache.SizeAsync`/`PartialLengthAsync` answer from the metadata length without decrypting
+  or taking the cache-wide lock; a locked key still throws.
+- **Import staging is collected (B6):** `ManagedBlobCache.ReconcileAsync` removes import staging a crashed import or a
+  closed tab left behind as protected capacity: native `partial/import-*` files untouched for an hour
+  (`FileBlobCache.CollectAbandonedImportsAsync`), and browser stagings that a reconciliation found idle and a later one,
+  at least an hour on, still finds idle (`BrowserBlobStore.CollectAbandonedImportsAsync`).
+- **Synchronous reader disposal releases its pin (B7):** disposing a `ManagedBlobCache` reader with `using` instead of
+  `await using` now releases its pin and lifetime lock in the background instead of keeping them.
+- **ReadyToPush trusts recent confirmations (B8):** `EnsureUploadsAsync` no longer asks the server again for an upload it
+  confirmed within `BlobTransferManagerOptions.UploadConfirmationValidity` (default ten minutes; `TimeSpan.Zero` keeps
+  the old behavior).
+- **Blob quotas and shared storage (B9):** `SyncBlobEndpointOptions.AuthorizeUploadAsync` lets the application refuse an
+  upload (`413 blob-quota-exceeded`), asked at start and at finish with the received size. `FileSystemBlobStore` locks
+  uploads with lock files instead of in-memory semaphores that were never removed, so several server processes can share
+  one directory.
+- **Credential renewal cancellation (B11):** `CredentialRenewals.Coalesce` runs the shared renewal under its own
+  cancellation; a caller giving up no longer cancels it for the others, and it stops once every caller gave up.
+- **IndexedDB connections (A14):** an open that completes after its blocked timeout is closed instead of blocking later
+  upgrades; a connection the browser closed (iOS backgrounding, site data cleared) is reopened on the next call; and a
+  failed transaction reports its cause (for example `quota`) instead of a generic error.
 - Add optional encryption-use admission keyed by actual key material, with a durable monotone invocation ceiling.
 - Add an IndexedDB capacity ledger with atomic accounting, paged crash-resumable reconciliation and stale-part
   completion/rename refusal. Schema 3 adds bounded managed hashing, Blob-backed raw reads and transactional completion;

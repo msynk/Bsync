@@ -12,6 +12,45 @@ public sealed class ManagedBlobCacheTests : IDisposable
     public void Dispose() { if (Directory.Exists(_root)) Directory.Delete(_root, true); }
     private static MemoryStream Bytes(byte value, int count = 4) => new(Enumerable.Repeat(value, count).ToArray());
 
+    [Fact(DisplayName = "B6: reconciliation removes import staging a crash left behind, and keeps recent staging")]
+    public async Task ReconcileCollectsAbandonedImports()
+    {
+        var cache = Cache(1024);
+        var partial = Path.Combine(_root, "bytes", "partial");
+        Directory.CreateDirectory(partial);
+        var abandoned = Path.Combine(partial, "import-" + Guid.NewGuid().ToString("N"));
+        var recent = Path.Combine(partial, "import-" + Guid.NewGuid().ToString("N"));
+        await File.WriteAllBytesAsync(abandoned, new byte[300]);
+        await File.WriteAllBytesAsync(recent, new byte[200]);
+        File.SetLastWriteTimeUtc(abandoned, DateTime.UtcNow - TimeSpan.FromHours(2));
+        var before = await new FileBlobCache(Path.Combine(_root, "bytes")).GetStoredBytesAsync();
+
+        await cache.ReconcileAsync();
+
+        Assert.False(File.Exists(abandoned));
+        Assert.True(File.Exists(recent));
+        Assert.Equal(before - 300, await new FileBlobCache(Path.Combine(_root, "bytes")).GetStoredBytesAsync());
+    }
+
+    [Fact(DisplayName = "B7: disposing a cache reader synchronously still releases its pin")]
+    public async Task SynchronousDisposeReleasesPin()
+    {
+        var cache = Cache(8);
+        var blob = await cache.ImportAsync(Bytes(3));
+        var reader = (await cache.OpenReadAsync(blob.Sha256))!;
+        Assert.Single((await cache.GetEntryAsync(blob.Sha256)).Owners);
+
+        reader.Dispose(); // using, not await using
+
+        for (var attempt = 0; attempt < 100 && (await cache.GetEntryAsync(blob.Sha256)).Owners.Length > 0; attempt++)
+        {
+            await Task.Delay(20);
+        }
+
+        Assert.Empty((await cache.GetEntryAsync(blob.Sha256)).Owners);
+        await cache.DeleteAsync(blob.Sha256); // unpinned content can be deleted again
+    }
+
     [Fact]
     public async Task ReimportRepairsSameLengthCorruptionAndPreservesOwnersAndOpenHandles()
     {

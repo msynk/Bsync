@@ -63,6 +63,7 @@ function openDatabase(name, blockedTimeoutMs) {
       return;
     }
     let blockedTimer = null;
+    let abandoned = false;
     req.onupgradeneeded = (event) => {
       const db = req.result;
       if (event.oldVersion < 1) {
@@ -86,10 +87,19 @@ function openDatabase(name, blockedTimeoutMs) {
       }
     };
     req.onblocked = () => {
-      blockedTimer = setTimeout(() => reject(fail("blocked", "Another tab keeps an older version of the database open.")), blockedTimeoutMs);
+      if (blockedTimer) return;
+      blockedTimer = setTimeout(() => {
+        abandoned = true;
+        reject(fail("blocked", "Another tab keeps an older version of the database open."));
+      }, blockedTimeoutMs);
     };
     req.onsuccess = () => {
       if (blockedTimer) clearTimeout(blockedTimer);
+      if (abandoned) {
+        // The caller already gave up (A14): an unreferenced open connection would block every later upgrade.
+        req.result.close();
+        return;
+      }
       resolve(req.result);
     };
     req.onerror = () => {
@@ -102,40 +112,73 @@ function openDatabase(name, blockedTimeoutMs) {
 async function connection(handle) {
   const entry = databases.get(handle);
   if (!entry) throw fail("closed", "The store has been disposed.");
-  if (entry.closedReason) throw fail(entry.closedReason, "The database was closed because another tab upgraded it; reload the page.");
+  if (entry.closedReason === "outdated") throw fail("outdated", "The database was closed because another tab upgraded it; reload the page.");
+  if (entry.closedReason) {
+    // The browser closed the connection (iOS backgrounding, site data cleared, a storage failure): reopen it
+    // transparently (A14). A database deleted meanwhile reopens empty with a new replica id, which .NET detects.
+    entry.reopening = entry.reopening || reopen(entry).finally(() => { entry.reopening = null; });
+    await entry.reopening;
+  }
   return entry.db;
 }
 
-export async function open(name, blockedTimeoutMs, keyBase64) {
-  const db = await openDatabase(name, blockedTimeoutMs);
-  let key;
+async function reopen(entry) {
+  const db = await openDatabase(entry.name, entry.blockedTimeoutMs);
   try {
-    key = await setUpEncryption(db, keyBase64);
+    entry.strict = await checkEncryption(db, entry.key);
+    entry.checkValue = await readMeta(db, "encryptionCheck");
+    await ensureIdentity(db);
   } catch (error) {
     db.close();
     throw classify(error);
   }
-  const handle = nextHandle++;
-  const entry = { db, name, closedReason: null, key };
+  attach(entry, db);
+}
+
+function attach(entry, db) {
+  entry.db = db;
+  entry.closedReason = null;
   // Another tab wants a newer schema: step aside instead of blocking it, and fail later calls explicitly.
   db.onversionchange = () => {
     db.close();
-    entry.closedReason = "outdated";
+    if (entry.db === db) entry.closedReason = "outdated";
   };
   db.onclose = () => {
-    entry.closedReason = entry.closedReason || "unavailable";
+    if (entry.db === db) entry.closedReason = entry.closedReason || "unavailable";
   };
-  databases.set(handle, entry);
+}
 
-  // Replica identity is created once per database.
+// Replica identity is created once per database.
+async function ensureIdentity(db) {
   const tx = db.transaction("meta", "readwrite");
+  const done = transactionDone(tx);
   const meta = tx.objectStore("meta");
   const existing = await request(meta.get(["", "replicaId"]));
   if (!existing) {
     meta.put({ collection: "", key: "replicaId", value: crypto.randomUUID().replaceAll("-", "") });
     meta.put({ collection: "", key: "incarnation", value: crypto.randomUUID().replaceAll("-", "") });
   }
-  await transactionDone(tx);
+  await done;
+}
+
+export async function open(name, blockedTimeoutMs, keyBase64) {
+  const db = await openDatabase(name, blockedTimeoutMs);
+  let key;
+  let strict;
+  let checkValue;
+  try {
+    key = await importKey(keyBase64);
+    strict = await checkEncryption(db, key);
+    checkValue = await readMeta(db, "encryptionCheck");
+    await ensureIdentity(db);
+  } catch (error) {
+    db.close();
+    throw classify(error);
+  }
+  const handle = nextHandle++;
+  const entry = { db: null, name, blockedTimeoutMs, closedReason: null, key, strict, checkValue, reopening: null };
+  attach(entry, db);
+  databases.set(handle, entry);
   return handle;
 }
 
@@ -147,10 +190,11 @@ export function close(handle) {
   }
 }
 
+// A failed request bubbles an error event to the transaction before tx.error is set; the abort that follows carries the
+// cause (for example QuotaExceededError on commit), so only onabort rejects (A14).
 function transactionDone(tx) {
   return new Promise((resolve, reject) => {
     tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(classify(tx.error));
     tx.onabort = () => reject(classify(tx.error || new DOMException("Transaction aborted", "AbortError")));
   });
 }
@@ -187,6 +231,7 @@ function strip(stored) {
 
 // ---- Encryption at rest (ADR-016): AES-GCM over every serialized document of a record, with a random 96-bit nonce per
 // value and the collection, id and field as additional data, so a value cannot be moved to another record or field.
+// Opening a database with a key seals any plain values first; afterwards plain values are refused (A8).
 // The key comes from the application at open and is kept in memory only (non-extractable). Ids, flags, timestamps,
 // versions and declared index keys stay readable: the store needs them for its indexes.
 const SEALED = ["current", "base", "pendingPayload", "observed", "conflictServer", "conflictLocal", "conflictBase"];
@@ -209,8 +254,13 @@ async function seal(key, value, aad) {
   return PREFIX + base64(iv) + ":" + base64(sealed);
 }
 
-async function unseal(key, value, aad) {
-  if (typeof value !== "string" || !value.startsWith(PREFIX)) return value; // written before encryption was enabled
+async function unseal(key, value, aad, strict) {
+  if (typeof value !== "string" || !value.startsWith(PREFIX)) {
+    // Once every value was sealed (A8), plain text can only come from outside the application: refuse it, so a forged
+    // value cannot bypass the binding to its record and field.
+    if (strict && typeof value === "string") throw fail("key", "A value is stored unencrypted in an encrypted database; it was changed outside the application.");
+    return value;
+  }
   if (!key) throw fail("key", "The database is encrypted and no key was given.");
   const [iv, sealed] = value.substring(PREFIX.length).split(":");
   try {
@@ -226,6 +276,11 @@ function keyOf(handle) {
   return entry ? entry.key : null;
 }
 
+function strictOf(handle) {
+  const entry = databases.get(handle);
+  return !!(entry && entry.strict);
+}
+
 async function sealRecord(handle, collection, record) {
   const key = keyOf(handle);
   if (!key || !record) return record;
@@ -239,9 +294,10 @@ async function sealRecord(handle, collection, record) {
 async function unsealRecord(handle, collection, record) {
   if (!record) return record;
   const key = keyOf(handle);
+  const strict = strictOf(handle);
   const plain = { ...record };
   for (const field of SEALED) {
-    if (typeof plain[field] === "string") plain[field] = await unseal(key, plain[field], `${collection}\u001f${record.id}\u001f${field}`);
+    if (typeof plain[field] === "string") plain[field] = await unseal(key, plain[field], `${collection}\u001f${record.id}\u001f${field}`, strict);
   }
   return plain;
 }
@@ -252,25 +308,176 @@ function unsealAll(handle, collection, records) {
 
 // Encryption state of a database: a check value sealed with the key proves later opens use the same key, and refuses
 // opening an encrypted database without one (or a plain one with existing data under a key, which would mix states).
-async function setUpEncryption(db, keyBase64) {
-  const tx = db.transaction("meta", "readonly");
-  const check = await request(tx.objectStore("meta").get(["", "encryptionCheck"]));
-  if (!keyBase64) {
-    if (check) throw fail("key", "The database is encrypted and no key was given.");
-    return null;
-  }
+async function importKey(keyBase64) {
+  if (!keyBase64) return null;
   const raw = unbase64(keyBase64);
   if (raw.length !== 32) throw fail("key", "An encryption key is 32 bytes.");
-  const key = await crypto.subtle.importKey("raw", raw, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
-  if (check) {
-    await unseal(key, check.value, "encryption-check");
-  } else {
-    const value = await seal(key, "bsync", "encryption-check");
-    const write = db.transaction("meta", "readwrite", { durability: "strict" });
-    write.objectStore("meta").put({ collection: "", key: "encryptionCheck", value });
-    await transactionDone(write);
+  return crypto.subtle.importKey("raw", raw, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+}
+
+// The check value is sealed text: "bsync" while plain values may still exist (before 0.6.0, or while a plain database is
+// being encrypted), "bsync:strict" once every value is sealed (A8). Being sealed, the marker cannot be forged or turned
+// back off without the key. Returns whether the database is strict.
+const CHECK = "bsync";
+const STRICT_CHECK = "bsync:strict";
+
+async function readMeta(db, key) {
+  const tx = db.transaction("meta", "readonly");
+  const record = await request(tx.objectStore("meta").get(["", key]));
+  return record ? record.value : null;
+}
+
+async function checkEncryption(db, key) {
+  if (await readMeta(db, "rotationTarget")) {
+    throw fail("key", "A key rotation is incomplete; finish it with IndexedDbEncryption.RotateKeyAsync(currentKey, newKey).");
   }
-  return key;
+  const tx = db.transaction("meta", "readonly");
+  const check = await request(tx.objectStore("meta").get(["", "encryptionCheck"]));
+  if (!key) {
+    if (check) throw fail("key", "The database is encrypted and no key was given.");
+    return false;
+  }
+  const state = check ? await unseal(key, check.value, "encryption-check", true) : null;
+  if (state === STRICT_CHECK) return true;
+  if (state !== null && state !== CHECK) throw fail("key", "The encryption check value is not recognized.");
+  // Refuse key-less opens from now on, seal every plain value page by page, then mark the database strict.
+  if (state === null) await writeCheck(db, key, CHECK);
+  await sealPlainRecords(db, key);
+  await writeCheck(db, key, STRICT_CHECK);
+  return true;
+}
+
+async function writeCheck(db, key, text) {
+  const value = await seal(key, text, "encryption-check");
+  const write = db.transaction("meta", "readwrite", { durability: "strict" });
+  const done = transactionDone(write);
+  write.objectStore("meta").put({ collection: "", key: "encryptionCheck", value });
+  await done;
+}
+
+function hasPlain(record) {
+  return SEALED.some((field) => typeof record[field] === "string" && !record[field].startsWith(PREFIX));
+}
+
+// Seals values written before encryption was enabled (A8). Sealing happens between transactions (WebCrypto must not be
+// awaited inside one); a record that another tab changed meanwhile is left alone, since its writer sealed it already.
+async function sealPlainRecords(db, key) {
+  let after = null;
+  for (;;) {
+    const read = db.transaction("records", "readonly");
+    const page = await request(read.objectStore("records").getAll(after ? IDBKeyRange.lowerBound(after, true) : null, 200));
+    if (page.length === 0) return;
+    const last = page[page.length - 1];
+    after = [last.collection, last.id];
+    const updates = [];
+    for (const record of page.filter(hasPlain)) {
+      const sealed = { ...record };
+      for (const field of SEALED) {
+        if (typeof sealed[field] === "string" && !sealed[field].startsWith(PREFIX)) {
+          sealed[field] = await seal(key, sealed[field], `${record.collection}\u001f${record.id}\u001f${field}`);
+        }
+      }
+      updates.push([record, sealed]);
+    }
+    if (updates.length === 0) continue;
+    const write = db.transaction("records", "readwrite", { durability: "strict" });
+    const done = transactionDone(write);
+    const records = write.objectStore("records");
+    const current = await Promise.all(updates.map(([record]) => request(records.get([record.collection, record.id]))));
+    updates.forEach(([record, sealed], i) => {
+      const now = current[i];
+      if (now && now.stamp === record.stamp && SEALED.every((field) => now[field] === record[field])) records.put(sealed);
+    });
+    await done;
+  }
+}
+
+// ---- Key rotation (A15): every sealed value is re-sealed under the new key, page by page. An encrypted marker names the
+// target key first, so a crash leaves a database that refuses normal opens until the same rotation runs again; values
+// that already open with the new key are skipped. Commits of handles opened before the rotation are refused (see commit).
+export async function rotateKey(name, blockedTimeoutMs, currentKeyBase64, newKeyBase64, stopAfterRecords) {
+  const db = await openDatabase(name, blockedTimeoutMs);
+  try {
+    const current = await importKey(currentKeyBase64);
+    const next = await importKey(newKeyBase64);
+    if (!current || !next) throw fail("key", "Both the current and the new key are required.");
+    const target = await readMeta(db, "rotationTarget");
+    if (target) {
+      await unseal(next, target, "rotation-target", true); // another rotation's target refuses this key
+    } else {
+      const check = await readMeta(db, "encryptionCheck");
+      if (!check) throw fail("key", "The database is not encrypted; open it with a key to encrypt it.");
+      await unseal(current, check, "encryption-check", true);
+      await sealPlainRecords(db, current); // a database still holding plain values is completed first
+      await putMeta(db, "rotationTarget", await seal(next, STRICT_CHECK, "rotation-target"));
+    }
+    let resealed = 0;
+    let after = null;
+    for (;;) {
+      const read = db.transaction("records", "readonly");
+      const page = await request(read.objectStore("records").getAll(after ? IDBKeyRange.lowerBound(after, true) : null, 200));
+      if (page.length === 0) break;
+      const last = page[page.length - 1];
+      after = [last.collection, last.id];
+      const updates = [];
+      for (const record of page) {
+        const rotated = { ...record };
+        let changed = false;
+        for (const field of SEALED) {
+          const value = rotated[field];
+          if (typeof value !== "string") continue;
+          const aad = `${record.collection}\u001f${record.id}\u001f${field}`;
+          let plain;
+          try {
+            plain = await unseal(current, value, aad, true);
+          } catch {
+            await unseal(next, value, aad, true); // already rotated, or neither key: then this throws
+            continue;
+          }
+          rotated[field] = await seal(next, plain, aad);
+          changed = true;
+        }
+        if (changed) updates.push([record, rotated]);
+      }
+      if (updates.length > 0) {
+        if (stopAfterRecords >= 0 && resealed + updates.length > stopAfterRecords) {
+          updates.length = Math.max(0, stopAfterRecords - resealed);
+        }
+        const write = db.transaction("records", "readwrite", { durability: "strict" });
+        const done = transactionDone(write);
+        const records = write.objectStore("records");
+        const now = await Promise.all(updates.map(([record]) => request(records.get([record.collection, record.id]))));
+        updates.forEach(([record, rotated], i) => {
+          const stored = now[i];
+          if (stored && stored.stamp === record.stamp && SEALED.every((field) => stored[field] === record[field])) records.put(rotated);
+        });
+        await done;
+        resealed += updates.length;
+        if (stopAfterRecords >= 0 && resealed >= stopAfterRecords) throw fail("interrupted", "Rotation stopped for a test.");
+      }
+    }
+    // Swap the check and drop the target together: from now on only the new key opens the database. Sealed before the
+    // transaction opens, since awaiting WebCrypto inside it would end it.
+    const nextCheck = await seal(next, STRICT_CHECK, "encryption-check");
+    const finish = db.transaction("meta", "readwrite", { durability: "strict" });
+    const finished = transactionDone(finish);
+    const meta = finish.objectStore("meta");
+    meta.put({ collection: "", key: "encryptionCheck", value: nextCheck });
+    meta.delete(["", "rotationTarget"]);
+    await finished;
+    return resealed;
+  } catch (error) {
+    throw classify(error);
+  } finally {
+    db.close();
+  }
+}
+
+async function putMeta(db, key, value) {
+  const write = db.transaction("meta", "readwrite", { durability: "strict" });
+  const done = transactionDone(write);
+  write.objectStore("meta").put({ collection: "", key, value });
+  await done;
 }
 
 export async function readMany(handle, collection, ids) {
@@ -312,6 +519,12 @@ export async function commit(handle, collection, entriesJson, metaJson, signatur
   const meta = tx.objectStore("meta");
   let outcome = "ok";
   try {
+    // A rotation (or encryption) started since this handle opened: its values would be sealed with a retired key (A15).
+    const entry = databases.get(handle);
+    const [check, rotating] = await Promise.all([request(meta.get(["", "encryptionCheck"])), request(meta.get(["", "rotationTarget"]))]);
+    if (rotating || ((check ? check.value : null) !== (entry ? entry.checkValue : null))) {
+      throw fail("key", "The encryption key of this database changed; reopen it with the current key.");
+    }
     const current = await Promise.all(entries.map((e) => request(records.get([collection, e.id]))));
     for (let i = 0; i < entries.length; i++) {
       const stamp = current[i] ? current[i].stamp : null;
@@ -454,7 +667,7 @@ export async function queryPage(handle, collection, afterId, limit, includeDelet
     ? prefix(collection)
     : IDBKeyRange.bound([collection, afterId], [collection, []], true, false);
   const records = await collect(index, range, limit, () => true);
-  return JSON.stringify(await Promise.all(records.map((r) => unseal(keyOf(handle), r.current, `${collection}\u001f${r.id}\u001fcurrent`))));
+  return JSON.stringify(await Promise.all(records.map((r) => unseal(keyOf(handle), r.current, `${collection}\u001f${r.id}\u001fcurrent`, strictOf(handle)))));
 }
 
 function indexRange(collection, name, lower, lowerOpen, upper, upperOpen, afterKey, afterId, descending) {
@@ -498,7 +711,7 @@ export async function queryIndex(handle, collection, signature, name, lower, low
       cursor.continue();
     };
   });
-  return JSON.stringify(await Promise.all(found.map((r) => unseal(keyOf(handle), r.current, `${collection}\u001f${r.id}\u001fcurrent`))));
+  return JSON.stringify(await Promise.all(found.map((r) => unseal(keyOf(handle), r.current, `${collection}\u001f${r.id}\u001fcurrent`, strictOf(handle)))));
 }
 
 export async function countIndex(handle, collection, signature, name, lower, lowerOpen, upper, upperOpen) {
@@ -534,7 +747,7 @@ export async function scanLive(handle, collection, afterId, limit) {
     ? prefix(collection)
     : IDBKeyRange.bound([collection, afterId], [collection, []], true, false);
   const records = await collect(index, range, limit, () => true);
-  return JSON.stringify(await Promise.all(records.map(async (r) => ({ id: r.id, stamp: r.stamp, current: await unseal(keyOf(handle), r.current, `${collection}\u001f${r.id}\u001fcurrent`) }))));
+  return JSON.stringify(await Promise.all(records.map(async (r) => ({ id: r.id, stamp: r.stamp, current: await unseal(keyOf(handle), r.current, `${collection}\u001f${r.id}\u001fcurrent`, strictOf(handle)) }))));
 }
 
 // entriesJson: [{ id, stamp, indexKeys }]. Records whose stamp changed were rewritten meanwhile (with keys); skipped.
@@ -577,7 +790,7 @@ export async function query(handle, collection, includeDeleted) {
   const db = await connection(handle);
   const index = db.transaction("records", "readonly").objectStore("records").index(includeDeleted ? "visible" : "live");
   const records = await collect(index, prefix(collection), Number.MAX_SAFE_INTEGER, () => true);
-  return JSON.stringify(await Promise.all(records.map((r) => unseal(keyOf(handle), r.current, `${collection}\u001f${r.id}\u001fcurrent`))));
+  return JSON.stringify(await Promise.all(records.map((r) => unseal(keyOf(handle), r.current, `${collection}\u001f${r.id}\u001fcurrent`, strictOf(handle)))));
 }
 
 export async function countDirty(handle, collection) {
@@ -668,7 +881,7 @@ export async function tryAcquireLease(name) {
   if (!navigator.locks) throw fail("unavailable", "Web Locks are not available in this browser.");
   let release;
   const released = new Promise((resolve) => { release = resolve; });
-  const acquired = await new Promise((resolve) => {
+  const acquired = await new Promise((resolve, reject) => {
     navigator.locks.request(name, { ifAvailable: true }, (lock) => {
       if (!lock) {
         resolve(false);
@@ -676,6 +889,9 @@ export async function tryAcquireLease(name) {
       }
       resolve(true);
       return released;
+    }).catch((error) => {
+      // A refused request (for example a SecurityError in an opaque origin) must settle (A7); after a grant this no-ops.
+      reject(fail("unavailable", `Web Locks refused the request (${(error && error.name) || error}).`));
     });
   });
   if (!acquired) return 0;

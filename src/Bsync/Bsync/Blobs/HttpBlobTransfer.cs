@@ -20,7 +20,10 @@ public sealed class HttpBlobTransferOptions
     /// <summary>The blob routes' prefix (<c>MapSyncBlobs</c>'s <c>prefix</c>). Default <c>sync/blobs</c>.</summary>
     public string BasePath { get; init; } = "sync/blobs";
 
-    /// <summary>The size of one upload request and of one appended download chunk. Default 4 MiB.</summary>
+    /// <summary>
+    /// The size of one upload request and of one appended download chunk (a download is read until a whole chunk arrived,
+    /// then appended once). Default 4 MiB, a multiple of the default chunked-encryption chunk size (1 MiB).
+    /// </summary>
     public int ChunkSize { get; init; } = 4 * 1024 * 1024;
 
     /// <summary>
@@ -29,6 +32,13 @@ public sealed class HttpBlobTransferOptions
     /// starts again from the beginning. Default <see langword="true"/>.
     /// </summary>
     public bool DirectUploads { get; init; } = true;
+
+    /// <summary>
+    /// The largest content sent to a presigned URL (B3). A direct upload is one request that restarts from the beginning
+    /// after any interruption, including a transfer manager's attempt budget, so larger content goes in resumable chunks
+    /// through the server instead. Default 8 MiB.
+    /// </summary>
+    public long MaxDirectUploadBytes { get; init; } = 8 * 1024 * 1024;
 
     /// <summary>
     /// Opts into the additive authenticated download-ticket endpoint. Requires a supporting server; unsupported routes
@@ -115,7 +125,7 @@ public sealed class HttpBlobTransfer
             {
                 if (status.Received < 0 || status.Received > source.Length) throw new InvalidDataException("The server returned an invalid upload offset.");
                 Report(sha256, BlobTransferDirection.Upload, status.Received, source.Length);
-                if (status.UploadUrl is { } direct && status.Received == 0 && _options.DirectUploads)
+                if (status.UploadUrl is { } direct && status.Received == 0 && _options.DirectUploads && source.Length <= _options.MaxDirectUploadBytes)
                 {
                     // Straight to the object store, in one request; the server verifies the hash at finish as usual.
                     await using (var stream = await source.OpenAsync(0, cancellationToken).ConfigureAwait(false))
@@ -254,18 +264,48 @@ public sealed class HttpBlobTransfer
                 var buffer = new byte[_options.ChunkSize];
                 while (held < size)
                 {
-                    // Whatever arrives is kept in chunks, so an interrupted download continues from it.
-                    var read = await stream.ReadAtLeastAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, size - held)), 1, throwOnEndOfStream: false, cancellationToken).ConfigureAwait(false);
+                    // Appended in whole chunks (B1): one append per ChunkSize bytes, not per socket read, since each append
+                    // costs a durable write. Bytes that arrived before a failure are still kept, so a retry continues there.
+                    var wanted = (int)Math.Min(buffer.Length, size - held);
+                    var read = 0;
+                    Exception? failure = null;
+                    try
+                    {
+                        while (read < wanted)
+                        {
+                            var count = await stream.ReadAsync(buffer.AsMemory(read, wanted - read), cancellationToken).ConfigureAwait(false);
+                            if (count == 0)
+                            {
+                                break;
+                            }
+
+                            read += count;
+                        }
+                    }
+                    catch (Exception error) when (read > 0 && error is IOException or HttpRequestException or OperationCanceledException)
+                    {
+                        failure = error;
+                    }
+
                     if (read == 0)
                     {
                         break;
                     }
 
-                    await cache.AppendPartialAsync(sha256, buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+                    await cache.AppendPartialAsync(sha256, buffer.AsMemory(0, read), CancellationToken.None).ConfigureAwait(false);
                     held += read;
                     received += read;
                     Bytes.Add(read, Down);
                     Report(sha256, BlobTransferDirection.Download, held, size);
+                    if (failure is not null)
+                    {
+                        System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
+                    }
+
+                    if (read < wanted)
+                    {
+                        break;
+                    }
                 }
 
                 if (held < size)

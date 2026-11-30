@@ -114,6 +114,21 @@ public interface IBlobCacheInventory
     Task<long> GetStoredBytesAsync(CancellationToken cancellationToken = default);
 }
 
+/// <summary>
+/// Marks a cache that stores content as is: <see cref="IBlobCache.SizeAsync"/> plus
+/// <see cref="IBlobCache.PartialLengthAsync"/> are the bytes it keeps for a hash, and nothing else grows with each write.
+/// <see cref="ManagedBlobCache"/> keeps a running total only over such a cache (B2); over a cache that adds per-write
+/// overhead (encryption envelopes, chunk manifests) it measures every entry on each reservation as before.
+/// </summary>
+internal interface IPlainBlobCache;
+
+/// <summary>A cache whose imports stage bytes under a private name that a crash can leave behind (B6).</summary>
+internal interface IImportStagingCollector
+{
+    /// <summary>Removes at most <paramref name="limit"/> staged imports idle for <paramref name="minimumAge"/>; returns the bytes removed.</summary>
+    Task<long> CollectAbandonedImportsAsync(TimeSpan minimumAge, int limit = 128, CancellationToken cancellationToken = default);
+}
+
 /// <summary>Optional bounded inventory of complete logical objects. Pages are ordinal, not a stable snapshot.</summary>
 public interface IBlobCachePagedInventory
 {

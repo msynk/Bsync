@@ -11,7 +11,7 @@ namespace Bsync.Blazor.Blobs;
 /// a reload. Quota and availability failures surface as <see cref="Storage.LocalStoreUnavailableException"/> (reasons
 /// <c>quota</c>, <c>unavailable</c>), never as silent success. Use one store per account and delete it on sign-out.
 /// </summary>
-public sealed class BrowserBlobStore : IBlobCacheReplacement, IBlobCacheInventory, IBlobCachePagedInventory
+public sealed class BrowserBlobStore : IBlobCacheReplacement, IBlobCacheInventory, IBlobCachePagedInventory, IPlainBlobCache, IImportStagingCollector
 {
     /// <inheritdoc />
     public bool SupportsVerifiedReplacement => true;
@@ -45,6 +45,21 @@ public sealed class BrowserBlobStore : IBlobCacheReplacement, IBlobCacheInventor
         cancellationToken.ThrowIfCancellationRequested();
         return await IndexedDbLocalStore<NoDocument>.Call(() =>
             _module.InvokeAsync<bool>("reconcileCapacity", Name, pageSize, restart)).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Removes at most <paramref name="limit"/> import stagings a closed tab or a crash left behind (B6) and returns the bytes
+    /// removed. A pass marks each staging it finds idle, and any write to it clears the mark; a later pass at least
+    /// <paramref name="minimumAge"/> after the mark removes it. Keep the age well above the longest pause within an import.
+    /// <see cref="ManagedBlobCache.ReconcileAsync"/> calls this with <see cref="ManagedBlobCache.AbandonedImportAge"/>.
+    /// </summary>
+    public async Task<long> CollectAbandonedImportsAsync(TimeSpan minimumAge, int limit = 128, CancellationToken cancellationToken = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(minimumAge, TimeSpan.Zero);
+        if (limit is < 1 or > 1000) throw new ArgumentOutOfRangeException(nameof(limit));
+        cancellationToken.ThrowIfCancellationRequested();
+        return await IndexedDbLocalStore<NoDocument>.Call(() => _module.InvokeAsync<long>("collectAbandonedImports", CancellationToken.None,
+            Name, (long)minimumAge.TotalMilliseconds, limit)).ConfigureAwait(false);
     }
 
     /// <summary>Origin-wide approximate usage/quota hints. Null means unavailable; estimates never guarantee a write will fit.</summary>

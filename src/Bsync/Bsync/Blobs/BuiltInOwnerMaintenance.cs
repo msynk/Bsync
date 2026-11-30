@@ -160,7 +160,8 @@ public sealed partial class BlobTransferManager
     /// <summary>
     /// Restores pins for durable jobs after interruption or a missing pin, without downloading or resuming terminal jobs.
     /// Requires this manager's account under exclusive maintenance ownership. At most 16 job records per page; each job's
-    /// full expected size is charged once, even if bytes are missing. Terminal pins remain until explicit ReleaseTerminalAsync.
+    /// full expected size is charged once, even if bytes are missing. Finished downloads that do not keep content offline are
+    /// not pinned again (B4); other terminal pins remain until ReleaseTerminalAsync or pruning.
     /// </summary>
     public async Task<MaintenancePageResult> ReconcilePinsAsync(AccountWorkScope scope, MaintenancePageRequest request, CancellationToken cancellationToken = default)
     {
@@ -176,7 +177,9 @@ public sealed partial class BlobTransferManager
             var record = page[0]; var job = Decode(record);
             if (job.Size < 0 || !Enum.IsDefined(job.State) || record.Key != Key(job.Sha256, job.Direction)) throw new InvalidDataException("Transfer inventory identity mismatch.");
             if (job.Size > request.MaximumBytes - bytes) return new(examined, bytes, after, true);
-            if (!request.DryRun) await managed.PinAsync(job.Sha256, record.Key, cancellationToken).ConfigureAwait(false);
+            // A finished download released its pin on purpose (B4), unless it keeps the content offline.
+            var released = job is { Direction: BlobTransferDirection.Download, State: BlobTransferState.Complete, KeepOffline: false };
+            if (!request.DryRun && !released) await managed.PinAsync(job.Sha256, record.Key, cancellationToken).ConfigureAwait(false);
             bytes += job.Size; examined++; after = record.Key;
         }
         return new(examined, bytes, after);

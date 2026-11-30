@@ -10,7 +10,7 @@ namespace Bsync.Blobs;
 /// <item><c>partial/&lt;sha256&gt;.part</c>: a transfer in progress, flushed after every append.</item>
 /// </list>
 /// </summary>
-public sealed class FileBlobCache : IBlobCacheReplacement, IBlobCacheInventory, IBlobCachePagedInventory
+public sealed class FileBlobCache : IBlobCacheReplacement, IBlobCacheInventory, IBlobCachePagedInventory, IPlainBlobCache, IImportStagingCollector
 {
     /// <inheritdoc />
     public bool SupportsVerifiedReplacement => true;
@@ -42,6 +42,43 @@ public sealed class FileBlobCache : IBlobCacheReplacement, IBlobCacheInventory, 
         cancellationToken.ThrowIfCancellationRequested();
         return Task.FromResult(System.IO.Directory.EnumerateFiles(_objects, "*", SearchOption.AllDirectories)
             .Concat(System.IO.Directory.EnumerateFiles(_partial)).Concat(System.IO.Directory.EnumerateFiles(_retired)).Sum(path => new FileInfo(path).Length));
+    }
+
+    /// <summary>
+    /// Deletes at most <paramref name="limit"/> import staging files (<c>partial/import-*</c>) not written to for
+    /// <paramref name="minimumAge"/>: an import interrupted by a crash leaves one, and it otherwise counts as protected
+    /// capacity forever (B6). A file still open by a live import is kept (Windows refuses the delete); keep the age well
+    /// above the longest import. Returns the bytes removed.
+    /// </summary>
+    public Task<long> CollectAbandonedImportsAsync(TimeSpan minimumAge, int limit = 128, CancellationToken cancellationToken = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(minimumAge, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
+        var horizon = DateTime.UtcNow - minimumAge;
+        long removed = 0;
+        var examined = 0;
+        foreach (var file in new DirectoryInfo(_partial).EnumerateFiles("import-*"))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (examined++ == limit) break;
+            if (file.LastWriteTimeUtc >= horizon) continue;
+            var length = file.Length;
+            try
+            {
+                file.Delete();
+                removed += length;
+            }
+            catch (IOException)
+            {
+                // Still open by a live import.
+            }
+            catch (UnauthorizedAccessException)
+            {
+                // Kept; the next collection retries.
+            }
+        }
+
+        return Task.FromResult(removed);
     }
 
     /// <summary>

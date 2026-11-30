@@ -78,7 +78,6 @@ public sealed class FileSystemBlobStore : IBlobStore
 {
     private readonly string _objects;
     private readonly string _uploads;
-    private readonly ConcurrentDictionary<string, SemaphoreSlim> _locks = new(StringComparer.Ordinal);
 
     /// <summary>Creates the store in <paramref name="directory"/> (created if needed).</summary>
     public FileSystemBlobStore(string directory)
@@ -88,6 +87,27 @@ public sealed class FileSystemBlobStore : IBlobStore
         _uploads = Path.Combine(directory, "uploads");
         Directory.CreateDirectory(_objects);
         Directory.CreateDirectory(_uploads);
+    }
+
+    /// <summary>
+    /// Serializes work on one upload across threads and processes sharing the directory (B9): an exclusive lock file next
+    /// to the partial upload, so no per-upload state accumulates in memory. Lock files are never deleted while in use (that
+    /// races on Unix); <see cref="PurgePartialsAsync"/> removes those of abandoned uploads.
+    /// </summary>
+    private async Task<IAsyncDisposable> LockAsync(string upload, CancellationToken cancellationToken)
+    {
+        var path = Path.Combine(_uploads, upload + ".lock");
+        for (var delay = 5; ; delay = Math.Min(delay * 2, 100))
+        {
+            try
+            {
+                return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.None);
+            }
+            catch (IOException)
+            {
+                await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+            }
+        }
     }
 
     /// <summary>A file-name-safe key for one caller scope's upload of a hash (one partial upload per scope and content).</summary>
@@ -117,9 +137,7 @@ public sealed class FileSystemBlobStore : IBlobStore
     public async Task<long?> AppendAsync(string upload, long offset, Stream content, long limit, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(content);
-        var gate = _locks.GetOrAdd(upload, _ => new SemaphoreSlim(1, 1));
-        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
+        await using var gate = await LockAsync(upload, cancellationToken).ConfigureAwait(false);
         {
             await using var file = new FileStream(UploadFile(upload), FileMode.OpenOrCreate, FileAccess.Write, FileShare.Read, 81920, useAsync: true);
             if (file.Length != offset)
@@ -151,18 +169,12 @@ public sealed class FileSystemBlobStore : IBlobStore
 
             return file.Length;
         }
-        finally
-        {
-            gate.Release();
-        }
     }
 
     /// <inheritdoc />
     public async Task<bool> CompleteAsync(string upload, string sha256, CancellationToken cancellationToken = default)
     {
-        var gate = _locks.GetOrAdd(upload, _ => new SemaphoreSlim(1, 1));
-        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
+        await using var gate = await LockAsync(upload, cancellationToken).ConfigureAwait(false);
         {
             var partial = UploadFile(upload);
             if (!await VerifyAsync(partial, sha256, cancellationToken).ConfigureAwait(false))
@@ -189,10 +201,6 @@ public sealed class FileSystemBlobStore : IBlobStore
             }
 
             return true;
-        }
-        finally
-        {
-            gate.Release();
         }
     }
 
@@ -248,6 +256,21 @@ public sealed class FileSystemBlobStore : IBlobStore
             {
                 file.Delete();
                 removed++;
+            }
+        }
+
+        foreach (var file in new DirectoryInfo(_uploads).EnumerateFiles("*.lock"))
+        {
+            if (file.LastWriteTimeUtc < before.UtcDateTime && !File.Exists(Path.ChangeExtension(file.FullName, ".part")))
+            {
+                try
+                {
+                    file.Delete();
+                }
+                catch (IOException)
+                {
+                    // Held by a live request.
+                }
             }
         }
 

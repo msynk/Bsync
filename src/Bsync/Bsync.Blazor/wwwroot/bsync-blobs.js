@@ -216,6 +216,29 @@ export function renamePartial(name, from, to) {
   });
 }
 
+// B6: import staging a closed tab or a crash left behind is otherwise kept, and charged, forever. A pass marks each
+// staging name it finds idle (any write clears the mark); a later pass at least minimumAgeMs after the mark removes it.
+export function collectAbandonedImports(name, minimumAgeMs, limit) {
+  if (!Number.isSafeInteger(minimumAgeMs) || minimumAgeMs < 0) throw new RangeError("Invalid minimum age.");
+  if (!Number.isInteger(limit) || limit < 1 || limit > 1000) throw new RangeError("Invalid limit.");
+  return run(name, async db => {
+    let removed = 0;
+    await mutate(db, async (payloads, capacity, put, remove) => {
+      const keys = await request(capacity.getAllKeys(IDBKeyRange.bound(["partial", "import-"], ["partial", "import-\uffff"])));
+      const names = [...new Set(keys.map(key => key[1]))].slice(0, limit);
+      const now = Date.now();
+      for (const staging of names) {
+        const idle = await request(capacity.get(["staging-idle", staging]));
+        if (!Number.isSafeInteger(idle)) { capacity.put(now, ["staging-idle", staging]); continue; }
+        if (now - idle < minimumAgeMs) continue;
+        for (const key of keys) if (key[1] === staging) removed += await request(capacity.get(key)) ?? 0;
+        await remove(partialRange(staging));
+      }
+    });
+    return removed;
+  });
+}
+
 export function discardPartial(name, sha) {
   return run(name, async (db) => {
     await mutate(db, async (payloads, capacity, put, remove) => await remove(partialRange(sha)));
@@ -280,7 +303,10 @@ async function mutate(db, action) {
       const previous = await request(capacity.get(key)) ?? 0;
       state.total += sizeOf(value) - previous;
       capacity.put(sizeOf(value), key); payloads.put(value, key);
-      if (key[0] === "partial") capacity.put(crypto.randomUUID(), ["partial-generation", key[1]]);
+      if (key[0] === "partial") {
+        capacity.put(crypto.randomUUID(), ["partial-generation", key[1]]);
+        capacity.delete(["staging-idle", key[1]]); // A write proves the staging is alive (B6).
+      }
     };
     const remove = async range => {
       await new Promise((resolve, reject) => {
@@ -290,7 +316,10 @@ async function mutate(db, action) {
           const cursor = req.result;
           if (!cursor) { resolve(); return; }
           state.total -= cursor.value;
-          if (cursor.key[0] === "partial") capacity.delete(["partial-generation", cursor.key[1]]);
+          if (cursor.key[0] === "partial") {
+            capacity.delete(["partial-generation", cursor.key[1]]);
+            capacity.delete(["staging-idle", cursor.key[1]]);
+          }
           cursor.delete(); cursor.continue();
         };
       });

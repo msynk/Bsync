@@ -184,8 +184,10 @@ IndexedDB through a narrow JS bridge: read records with write stamps, run transf
 strict-durability transaction that aborts if a stamp changed, and retry. Documents are stored as JSON strings to keep
 64-bit numbers and unknown members exact. A Web Locks lease elects one replicating tab, but correctness relies on the
 stamps. Quota, eviction and private-mode failures are errors, never success. SQLite-WASM on OPFS is deferred until a
-benchmark needs it. Not tested: native Safari, mobile browsers, real quota pressure. Lease leak (A7), connection edge
-cases (A14), interop cost (P9, P10), cross-tab messaging (E1) and worker/OPFS (E2) are tracked in
+benchmark needs it. Not tested: native Safari, mobile browsers, real quota pressure. A cancelled lease request releases a
+late grant (A7); an open abandoned after its blocked timeout is closed, a connection the browser closed is reopened
+transparently, and transaction failures keep their cause (A14). Interop cost (P9, P10), cross-tab messaging (E1) and
+worker/OPFS (E2) are tracked in
 [implementation plan](implementation-plan.md). **Status:** Accepted.
 
 ### ADR-018: Declared secondary indexes in local stores
@@ -294,8 +296,11 @@ wrong or missing key fails explicitly, never as an empty replica. SQLite connect
 each physical connection is keyed with `PRAGMA key` and tagged with a one-way fingerprint, so pools (Bsync's and
 Microsoft.Data.Sqlite's) hold no key and a pooled connection is reused only for the same key. Encrypting in place folds
 and removes the plain write-ahead log before the swap and closes only that file's pool (A11); deleted plain blocks may
-survive on flash storage. Unmaintained SQLCipher bundle (R4) and plaintext accepted by encrypted IndexedDB (A8) are
-tracked in [implementation plan](implementation-plan.md). **Status:** Accepted; opt-in.
+survive on flash storage. An encrypted IndexedDB replica keeps a sealed `bsync:strict` marker once every value is sealed
+(a plain replica opened with a key is sealed in place first) and then refuses plain values (A8). `IndexedDbEncryption.RotateKeyAsync`
+re-encrypts under a new key behind an encrypted rotation-target marker, resumable after a crash; commits from handles
+opened before the rotation are refused (A15). Unmaintained SQLCipher
+bundle (R4) is tracked in [implementation plan](implementation-plan.md). **Status:** Accepted; opt-in.
 
 ### ADR-025: Encrypted blob envelopes (v1)
 
@@ -304,7 +309,8 @@ plaintext hash, mode, key and length as associated data, and checks digest, leng
 exposing bytes. Platform and Web Crypto only. Objects are capped at 16 MiB; appends rewrite and opens authenticate the
 whole object. Rotation and migration (copy-and-verify, source kept) commit through metadata CAS; key or data failures
 never trigger repair or empty fallback. Hashes, sizes and timing stay visible; random nonces need a per-key budget.
-Whole-object cost (B2), subkeys instead of a nonce ledger (B12) and cryptographic review (R5) are tracked in
+Sizes come from the metadata length (bound into the associated data) without decrypting. Subkeys instead of a nonce
+ledger (B12) and cryptographic review (R5) are tracked in
 [implementation plan](implementation-plan.md). **Status:** Accepted; opt-in.
 
 ### ADR-027: Account composition, owned read models and protected metadata
@@ -367,9 +373,11 @@ never produce an empty store. **Status:** Accepted; implementation in progress (
 means verified bytes, not business acceptance. `ManagedBlobCache` records pin owners, reserves capacity before writes and
 guards deletion with a **non-expiring** physical lock, because an expiring fence could let a delayed worker delete newly
 pinned content. Package manifests are immutable (≤ 256 items); activation verifies every required item and switches one
-pointer atomically, so an incomplete candidate never replaces a complete revision. Download and cache cost (B1, B2),
-automatic pin release (B4), job failure handling (B5) and staging sweep (B6) are tracked in
-[implementation plan](implementation-plan.md). **Status:** Accepted; implementation in progress.
+pointer atomically, so an incomplete candidate never replaces a complete revision. Over a plain store the cache keeps
+a running byte total and an LRU index of unpinned entries in the same atomic metadata write as each entry, so a
+reservation does not scan the cache; bytes outside any entry are re-measured on an interval and before any refusal.
+Over encrypted or chunked stores every reservation measures every entry. Reconciliation removes import staging left
+idle for an hour (B6). **Status:** Accepted; implementation in progress.
 
 ### ADR-022: Recoverable workflows, command identity and controlled publication
 

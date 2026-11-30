@@ -26,6 +26,11 @@ public static class IndexedDbSyncServiceCollectionExtensions
     /// </param>
     /// <param name="configure">Optional changes to intervals, backoff or conflict policy.</param>
     /// <param name="indexes">Secondary indexes the replica maintains for <see cref="SyncQuery{TDocument}.Index"/> queries (ADR-018).</param>
+    /// <param name="encryptionKey">
+    /// Returns the account's 32-byte key to encrypt its replica at rest (ADR-016), or <see langword="null"/> for none. Supply
+    /// it from somewhere the browser profile does not keep it (for example fetched from your server after sign-in). A plain
+    /// replica opened with a key is sealed in place first; from then on it refuses plain values and opens only with the key.
+    /// </param>
     public static IServiceCollection AddBrowserSyncCollection<TDocument>(
         this IServiceCollection services,
         string collection,
@@ -33,7 +38,8 @@ public static class IndexedDbSyncServiceCollectionExtensions
         Func<IServiceProvider, string, ISyncTransport<TDocument>> transport,
         Func<IServiceProvider, CancellationToken, Task<string>>? resolveAccount = null,
         Func<SyncSessionOptions<TDocument>, SyncSessionOptions<TDocument>>? configure = null,
-        IEnumerable<SyncIndex<TDocument>>? indexes = null)
+        IEnumerable<SyncIndex<TDocument>>? indexes = null,
+        Func<IServiceProvider, string, CancellationToken, Task<byte[]?>>? encryptionKey = null)
         where TDocument : class, ISyncEntity
     {
         ArgumentNullException.ThrowIfNull(services);
@@ -56,9 +62,10 @@ public static class IndexedDbSyncServiceCollectionExtensions
                     CreateTransport = account => transport(sp, account),
                     OpenReplica = async (account, cancellationToken) =>
                     {
+                        var key = encryptionKey is null ? null : await encryptionKey(sp, account, cancellationToken).ConfigureAwait(false);
                         var store = await IndexedDbLocalStore<TDocument>.OpenAsync(
                             js,
-                            new IndexedDbStoreOptions { DatabaseName = $"bsync-{account}", Collection = collection },
+                            new IndexedDbStoreOptions { DatabaseName = $"bsync-{account}", Collection = collection, EncryptionKey = key },
                             documentType,
                             declared,
                             cancellationToken).ConfigureAwait(false);

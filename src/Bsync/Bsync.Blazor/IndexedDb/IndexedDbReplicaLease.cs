@@ -25,14 +25,26 @@ public sealed class IndexedDbReplicaLease : IAsyncDisposable
     }
 
     /// <summary>Tries to take the lease named <paramref name="name"/>; returns <see langword="null"/> if another tab holds it.</summary>
-    /// <exception cref="LocalStoreUnavailableException">Web Locks are unavailable.</exception>
+    /// <remarks>
+    /// Cancellation never abandons the browser's answer (A7): a lock granted after cancellation was requested is released
+    /// before <see cref="OperationCanceledException"/> is thrown, so another tab can still take the lease.
+    /// </remarks>
+    /// <exception cref="LocalStoreUnavailableException">Web Locks are unavailable or refused the request.</exception>
     public static async Task<IndexedDbReplicaLease?> TryAcquireAsync(IJSRuntime js, string name, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(js);
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         var module = await IndexedDbLocalStore<Placeholder>.ImportAsync(js, cancellationToken).ConfigureAwait(false);
-        var id = await IndexedDbLocalStore<Placeholder>.Call(() => module.InvokeAsync<int>("tryAcquireLease", cancellationToken, name)).ConfigureAwait(false);
-        return id == 0 ? null : new IndexedDbReplicaLease(module, id);
+        cancellationToken.ThrowIfCancellationRequested();
+        var id = await IndexedDbLocalStore<Placeholder>.Call(() => module.InvokeAsync<int>("tryAcquireLease", CancellationToken.None, name)).ConfigureAwait(false);
+        var lease = id == 0 ? null : new IndexedDbReplicaLease(module, id);
+        if (lease is not null && cancellationToken.IsCancellationRequested)
+        {
+            await lease.DisposeAsync().ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+
+        return lease;
     }
 
     /// <summary>Releases the lease so another tab can take it.</summary>

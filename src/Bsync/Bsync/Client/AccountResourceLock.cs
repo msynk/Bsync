@@ -41,7 +41,9 @@ public sealed class FileAccountResourceLock : IAccountResourceLock
             return ValueTask.FromResult<IAsyncDisposable?>(new FileStream(path, FileMode.Open,
                 exclusive ? FileAccess.ReadWrite : FileAccess.Read, exclusive ? FileShare.None : FileShare.Read));
         }
-        catch (IOException error) when ((error.HResult & 0xffff) is 32 or 33 or 11)
+        // Lock held elsewhere: Windows sharing/lock violation (32, 33); EWOULDBLOCK is 11 on Linux and Android, 35 on Apple
+        // platforms (B10, not yet verified on a device).
+        catch (IOException error) when ((error.HResult & 0xffff) is 32 or 33 or 11 or 35)
         { return ValueTask.FromResult<IAsyncDisposable?>(null); }
     }
 }

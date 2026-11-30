@@ -43,7 +43,9 @@ public static partial class Harness
                 if (old.Any(b => b != 9)) throw new Exception("Repair changed an existing reader's generation.");
             }
         }
-        if (!owners.SequenceEqual((await cache.GetEntryAsync(hash)).Owners.Order())) throw new Exception("Repair changed durable owners.");
+        // Other owners survive; the finished repair download released its own transfer pin (B4).
+        static IEnumerable<string> Others(IEnumerable<string> all) => all.Where(o => !o.StartsWith("transfers/", StringComparison.Ordinal)).Order();
+        if (!Others(owners).SequenceEqual(Others((await cache.GetEntryAsync(hash)).Owners))) throw new Exception("Repair changed durable owners.");
         if ((await transfers.GetRepairAsync(hash))?.State != BlobRepairState.Completed) throw new Exception("Repair journal not completed.");
         await metadata.DeleteAllAsync();
         await BrowserBlobStore.DeleteAllAsync(_js, account.StorageKey);

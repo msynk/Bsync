@@ -208,7 +208,8 @@ public sealed class BlobRepairTests : IDisposable
         using var http = new HttpClient(new Handler(_ => throw new Exception("Unexpected network"))) { BaseAddress = new("https://repair.test/") };
         var (transfers, _) = Managers(cache, http, store);
         await cache.ImportPinnedAsync(new MemoryStream(Content), "pending/draft");
-        await transfers.EnqueueAsync(Hash, 4, BlobTransferDirection.Download);
+        // Kept offline, so the finished job still owns a pin for the cleanup journal to release (B4).
+        await transfers.EnqueueAsync(Hash, 4, BlobTransferDirection.Download, keepOffline: true);
         await transfers.DrainAsync(TimeSpan.FromSeconds(10));
         store.FailAfterCleanupCommit = true;
         await Assert.ThrowsAsync<IOException>(() => transfers.ReleaseTerminalAsync(Hash, BlobTransferDirection.Download));

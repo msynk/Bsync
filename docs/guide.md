@@ -146,6 +146,9 @@ app.MapSyncBlobs(store, new MyBlobAccess(connectionString), syncOptions).Require
   Unauthorized reads get 404, so a hash does not reveal existence. Storage is deduplicated, uploads are not: each scope
   uploads content itself before it counts as holding it.
 - `SyncBlobEndpointOptions.MaxSize` defaults to 200 MiB. Routes are in [protocol](protocol.md), section 8.
+- Per-tenant quotas: `SyncBlobEndpointOptions.AuthorizeUploadAsync` returns whether the caller's scope may store `size`
+  more bytes (`413 blob-quota-exceeded` otherwise). Several server processes may share one `FileSystemBlobStore`
+  directory.
 - With cookie authentication, set `SyncBlobEndpointOptions.RequireProtocolHeader = true` once every client is 0.6.0 or
   later, and use `HttpBlobTransferOptions.DownloadTickets`: every blob request then carries `Bsync-Protocol`, so browsers
   preflight it and other sites cannot use the user's cookies on these routes.
@@ -208,13 +211,27 @@ missing prepared content.
   `EnqueueAsync(hash, size, Upload)`, and gate the document with `ReadyToPush`.
 - **Jobs:** `DrainAsync(budget, ct)` runs bounded attempts. Paused, credential-blocked and failed jobs need a host
   decision; requeue with `SetStateAsync(..., BlobTransferState.Queued)` after fixing the cause.
+- **Capacity accounting:** over `FileBlobCache` or `BrowserBlobStore`, a write reads a running total and evicts the
+  least recently used unpinned content through an index, so its cost does not grow with the cache. Bytes no entry
+  records (legacy files, staging) are measured every `MeasurementInterval` (init property, default five minutes) and
+  before any capacity refusal; between measurements, content dropped into the directory by other means is not seen.
+  Over an encrypted or chunked cache, every reservation still measures every entry.
+- **Downloaded content:** a finished download releases its pin, so the content stays only until capacity needs the
+  space. Pass `keepOffline: true` to `EnqueueAsync` for content the user asked to keep, or pin it under your own owner.
+  Drains remove complete and canceled jobs older than `BlobTransferManagerOptions.TerminalJobRetention` (default seven
+  days; removing a job never deletes content).
+- **Large uploads:** content above `HttpBlobTransferOptions.MaxDirectUploadBytes` (default 8 MiB) goes in resumable
+  chunks through the server even when the store offers a presigned URL, because a direct upload restarts from zero after
+  any interruption.
 - **Pins:** `MaintainOwnersAsync` resolves only explicitly named `app/` pins; your resolver returns Live, Released,
   Unknown or Unavailable, and only permanent Released allows removal. Never reuse owner ids or expire pins by age.
 - **Bounded maintenance:** prefer `ReconcilePageAsync` and `CollectRetiredPageAsync` with persisted cursors over the
   full-list `ReconcileAsync`/`ListAsync`. Unknown files and abandoned partials are kept and count against capacity.
 
-Known gaps: download pins are not released automatically and terminal jobs are not pruned, so caches can fill (B4);
-locked keys fail jobs instead of deferring them (B5); orphaned import staging is not collected (B6). A simpler
+- **Recovery:** a locked key defers a job and retries it; after renewing credentials call `ResumeCredentialWaitsAsync()`;
+  `ListAsync(state)` shows what waits or failed.
+
+Known gap: the Tasks sample never releases its attachment pins (B4). A simpler
 attachments facade is planned (D7).
 
 #### Offline packages and package sets
@@ -398,7 +415,9 @@ exact key from `ISecureStorage` (stored under `ProtectedLocalKeys.StorageName(re
 **Browser:** the Notes PWA's *Offline unlock example* opens an encrypted notebook with a user-held 32-byte recovery
 key; a wrong key keeps the existing database. Encryption covers persisted document payloads only (ids, timestamps,
 indexes, orchestration metadata and blobs stay readable), and code running in the origin can read whatever is
-unlocked. The IndexedDB store still accepts unprefixed plaintext records and has no key rotation (A8). Closed-tab sync
+unlocked. An encrypted IndexedDB store refuses plain values (A8); pass the key with the `encryptionKey` parameter of
+`AddBrowserSyncCollection`, and change it with `IndexedDbEncryption.RotateKeyAsync` (keep both keys until it returns;
+an interrupted rotation resumes when called again). Closed-tab sync
 is unsupported (E5).
 
 #### Account maintenance
@@ -557,10 +576,17 @@ retries). Override the logger with `SyncSessionOptions.Logger`.
 |---|---|---|
 | `bsync.server.requests` | `bsync.collection`, `bsync.endpoint` (`pull`, `push`, `hints`), `bsync.result` | Every protocol request. |
 | `bsync.server.push.operations` | `bsync.collection`, `bsync.outcome`, `bsync.duplicate` | Operations decided. |
+| `bsync.server.request.duration` (s, histogram) | `bsync.collection`, `bsync.endpoint` (`pull`, `push`, `pull-batch`), `bsync.result` | Latency of each request and of each batch part (`canceled` when the client went away). |
+| `bsync.server.hints.subscribers` (up-down) | `bsync.collection` (`*` for a group's multiplexed stream) | Open hint streams. |
 | `bsync.server.blob.bytes`, `bsync.server.blob.requests` | `bsync.direction`, `bsync.endpoint`, `bsync.result` | Blob traffic through the server (presigned traffic excluded). |
 
 Logs: `SyncRequestRefused` (1; Information for 4xx, Warning for 5xx) and `SyncAuthorityFailed` (2, Error; the client
-gets a retryable `503 unavailable`). Server tracing, latency and lock-wait metrics are planned (O1).
+gets a retryable `503 unavailable`).
+
+Tracing: the `Bsync.Server` activity source (`SyncEndpoints.ActivitySourceName`) starts one activity per pull, push,
+pull batch and batch part (`bsync pull`, `bsync push`, `bsync pull-batch`), tagged like the metrics, with an error status
+for any result other than `ok`. Add the source to your OpenTelemetry tracer (`AddSource("Bsync.Server")`) and the meter
+(`AddMeter("Bsync.Server")`). Feed-lock wait and replication lag per scope are not measured yet (O1).
 
 #### Offline metrics
 
@@ -1023,5 +1049,5 @@ unindexed ordered page misses at 50,000 documents (and at 10,000 with SQLite). N
 | Unusable index keys fall back to loading the whole collection; `CountAsync` deserializes everything | P11, P12 |
 | SQLite allocates 47 KB per pushed document, against 14.5 KB in memory | P13 |
 | Blazor Server reads the whole scope for each query and commit | P15 |
-| Downloads append on every socket read, and v1 re-encryption cost grows quadratically; the cache scans on every write | B1, B2 |
+| v1 encrypted appends rewrite the whole partial (quadratic for large objects; use chunked v2) | ADR-025 |
 | No phone, tablet or network-latency measurements; per-target budgets, peak memory, write amplification and cancellation latency are not measured | R8, E6 |

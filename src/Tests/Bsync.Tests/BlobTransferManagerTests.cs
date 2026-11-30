@@ -25,7 +25,7 @@ public sealed class BlobTransferManagerTests : IAsyncLifetime
     private FileBlobCache Cache() => new(Path.Combine(_directory, "cache"));
     private BlobTransferManager Manager(IOrchestrationStore store, HttpMessageHandler handler, string endpoint = "https://example.test/", int scanLimit = 1000) =>
         new(store, Cache(), new(new HttpClient(handler) { BaseAddress = new(endpoint) }, new() { ChunkSize = 1024 }),
-            new() { TimeProvider = _time, ScanLimit = scanLimit });
+            new() { TimeProvider = _time, ScanLimit = scanLimit, UploadConfirmationValidity = TimeSpan.Zero });
 
     [Fact]
     public async Task ReadyToPushRevalidatesHistoricalCompletionAndPreservesExplicitPause()
