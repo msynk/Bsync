@@ -886,7 +886,7 @@ public sealed class SyncEngine<TDocument>
     {
         try
         {
-            var response = await _transport.PushAsync(new PushRequest<TDocument>(operations), cancellationToken).ConfigureAwait(false);
+            var response = await _transport.PushAsync(new PushRequest<TDocument>(operations) { Features = ReplicaFeatures }, cancellationToken).ConfigureAwait(false);
             return response?.Outcomes is { } outcomes ? [.. outcomes] : throw new SyncProtocolException("The server returned no push result.");
         }
         catch (SyncTransportException tooLarge) when (tooLarge.ErrorCode == SyncErrorCodes.PayloadTooLarge && !tooLarge.IsTransient)
@@ -1124,6 +1124,7 @@ public sealed class SyncEngine<TDocument>
             }
 
             var acknowledgements = new List<RecordUpdate<TDocument>>();
+            List<string>? hidden = null;
             var failedGroups = new List<string>();
             foreach (var operation in operations)
             {
@@ -1138,7 +1139,15 @@ public sealed class SyncEngine<TDocument>
                 switch (outcome.Kind)
                 {
                     case PushOutcomeKind.Accepted:
-                        _clock.Update(outcome.Document!.UpdatedAt);
+                        if (outcome.Document is { } acceptedDocument)
+                        {
+                            _clock.Update(acceptedDocument.UpdatedAt);
+                        }
+                        else
+                        {
+                            (hidden ??= []).Add(operation.DocumentId); // A4: accepted, but no longer readable by this caller
+                        }
+
                         acknowledgements.Add(new RecordUpdate<TDocument>(
                             operation.DocumentId,
                             existing => ApplyAccepted(existing, operation.OperationId, outcome, generation))
@@ -1181,6 +1190,13 @@ public sealed class SyncEngine<TDocument>
             }
 
             await CommitAsync(SyncChangeKind.Sync, acknowledgements, cancellationToken: cancellationToken).ConfigureAwait(false);
+            if (hidden is { Count: > 0 })
+            {
+                // A4: the caller can no longer read these documents; their clean copies leave the device.
+                await _store.PurgeAsync(hidden, generation + 1, cancellationToken).ConfigureAwait(false);
+                Notify(new SyncChange(SyncChangeKind.Remote, hidden));
+                hidden = null;
+            }
 
             foreach (var operation in operations)
             {
@@ -1492,7 +1508,9 @@ public sealed class SyncEngine<TDocument>
             }
 
             var carriesState = outcome.Kind is PushOutcomeKind.Accepted or PushOutcomeKind.Conflict;
-            if (carriesState
+            // A4: an accepted write may come without its document when it removed the caller's own access.
+            var hiddenAccepted = outcome.Kind == PushOutcomeKind.Accepted && outcome.Document is null && outcome.Version is >= 1;
+            if (carriesState && !hiddenAccepted
                 && (outcome.Document is null
                     || outcome.Version is not >= 1
                     || !string.Equals(outcome.Document.Id, operation.DocumentId, StringComparison.Ordinal)))
@@ -1517,9 +1535,18 @@ public sealed class SyncEngine<TDocument>
             return null;
         }
 
+        if (outcome.Document is null)
+        {
+            // A4: the write committed but took away this caller's read access. A clean copy is purged after this commit
+            // (like a pulled removal); a later local edit is hidden and, when pushed, answered forbidden and parked.
+            return existing.LocalRevision == pending.Revision
+                ? existing with { Pending = null, IsDirty = false, Rejection = null, BaseVersion = outcome.Version, Generation = generation, MissingAfterReset = true }
+                : existing with { Pending = null, BaseVersion = outcome.Version, Generation = generation, MissingAfterReset = true };
+        }
+
         // Base and current share one document: documents in records are never mutated in place. The outcome's document
         // is this engine's alone (the transport deserialized or copied it), and the store copies what it keeps (D9).
-        var confirmed = outcome.Document!;
+        var confirmed = outcome.Document;
         var rebased = existing with
         {
             Base = confirmed,

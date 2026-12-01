@@ -1562,8 +1562,10 @@ static class Bsync.Protocol.PushErrorCodes
   const System.String GroupFailed = "group-failed"
   const System.String GroupsUnsupported = "groups-unsupported"
   const System.String Invalid = "invalid"
+  const System.String InvalidDocument = "invalid-document"
   const System.String OperationIdReused = "operation-id-reused"
   const System.String PayloadTooLarge = "payload-too-large"
+  const System.String ServerError = "server-error"
   const System.String Unavailable = "unavailable"
 record Bsync.Protocol.PushOperation<TDocument> where TDocument : class, Bsync.ISyncEntity
   System.Boolean Equals(Bsync.Protocol.PushOperation<TDocument> other)
@@ -1607,6 +1609,7 @@ record Bsync.Protocol.PushOutcome<TDocument> where TDocument : class, Bsync.ISyn
 record Bsync.Protocol.PushRequest<TDocument> where TDocument : class, Bsync.ISyncEntity
   System.Boolean Equals(Bsync.Protocol.PushRequest<TDocument> other)
   System.Collections.Generic.IReadOnlyList<Bsync.Protocol.PushOperation<TDocument>> Operations { get; init; }
+  System.Collections.Generic.IReadOnlyList<System.String> Features { get; init; }
   System.Void Deconstruct(out System.Collections.Generic.IReadOnlyList<Bsync.Protocol.PushOperation<TDocument>> Operations)
   ctor(System.Collections.Generic.IReadOnlyList<Bsync.Protocol.PushOperation<TDocument>> Operations)
   virtual System.Boolean Equals(System.Object obj)

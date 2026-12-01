@@ -1,6 +1,6 @@
 // Bsync IndexedDB store: a deliberately small bridge. All protocol logic stays in .NET.
 //
-// Layout (schema version 4), one database per account namespace:
+// Layout (schema version 5), one database per account namespace:
 //   records: keyPath ["collection", "id"]; values carry serialized documents as strings and every 64-bit
 //            number as a decimal string (JavaScript numbers lose precision above 2^53).
 //            Sparse index keys (present only when the record qualifies):
@@ -14,12 +14,13 @@
 //                          multiEntry index serves them all). Keys are computed in .NET (record.indexKeys) and kept
 //                          only for live, visible records, and only while meta [collection, "indexes"] names the
 //                          writer's index set; a writer with another set stores "!" there and queries fall back.
+//            baseSame, payloadSame, observedSame (schema 5, P10): the field equals `current` and is not stored again.
 //   meta:    keyPath ["collection", "key"]
 //
 // Writes are optimistic: .NET reads records with their write stamps, computes new states, and commits in
 // one readwrite transaction that aborts if any stamp changed. No transaction spans a .NET await.
 
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 5;
 const databases = new Map();
 let nextHandle = 1;
 
@@ -85,6 +86,9 @@ function openDatabase(name, blockedTimeoutMs) {
         // 3 -> 4: secondary indexes. Existing records get their keys when a store declaring indexes opens.
         req.transaction.objectStore("records").createIndex("ix", "ixKeys", { multiEntry: true });
       }
+      // 4 -> 5: base, pending payload and observed copies equal to the current document are flagged instead of stored
+      // (P10). No data changes; the version closes tabs of an older application, which would read a flagged base as
+      // missing ("outdated").
     };
     req.onblocked = () => {
       if (blockedTimer) return;

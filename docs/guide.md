@@ -231,7 +231,7 @@ missing prepared content.
 - **Recovery:** a locked key defers a job and retries it; after renewing credentials call `ResumeCredentialWaitsAsync()`;
   `ListAsync(state)` shows what waits or failed.
 
-Known gap: the Tasks sample never releases its attachment pins (B4). A simpler
+The Tasks sample releases a task's attachment pins once the server accepted the task. A simpler
 attachments facade is planned (D7).
 
 #### Offline packages and package sets
@@ -826,7 +826,7 @@ the API, behaviour, store schemas or optional wire features; a patch release nev
 | Store | 0.1.0 | 0.2.0 | 0.4.0 | 0.5.0 | 0.6.0 (unreleased) |
 |---|---|---|---|---|---|
 | SQLite document schema | 3 | 5 (from 3 in place) | 5 | 5 | 5 |
-| IndexedDB document schema | 3 | 4 (from 3 in place) | 4 | 4 | 4 |
+| IndexedDB document schema | 3 | 4 (from 3 in place) | 4 | 4 | 5 (from 3 or 4 in place) |
 | Orchestration metadata (SQLite/IndexedDB) | – | – | schema 1 (separate from the document schema) | feature header 2, set explicitly when protected payloads or v2 blobs are enabled | feature version 3, set on first use of package sets |
 | Browser blob database | – | 1 or 2 | 1 or 2 | 1 or 2 | 3 (from 1 or 2 in place) |
 | PostgreSQL authority | 1 | 2 (from 1 in place) | 2 | 2 | 2 |
@@ -932,12 +932,18 @@ Apart from the fail-closed endpoints below, the public APIs add to 0.5.0. Everyt
 - **`ServerSyncCollection` notifications are asynchronous** (P15): a subscriber is called once per burst of commits,
   about 50 ms later (`ChangeNotificationDelay`), on a thread-pool thread, not inside the committing call. Components
   already dispatch with `InvokeAsync`; code that read a counter right after a write must wait for it.
+- **Throwing hooks reject one operation** (A3): a `Validator`, `CanWrite` or write handler that throws now rejects its
+  operation with `server-error` instead of failing the request with 503. To make the replica retry, throw a database or
+  I/O exception or return `SyncWriteDecision.RetryLater`.
 - **Custom `ILocalStore` implementations** get three members with default implementations: `CountLiveAsync` (pages
   through the documents), `GetStaleAsync(generation, limit, afterId)` (reads every stale record) and
   `PrepareIndexAsync` (false: no stored index keys). Override them with a database count, a keyset continuation and,
   for a store with index keys, a check (and rebuild) of those keys; the shared conformance cases check the first two.
 - **SQL Server workflow classes** moved from the Tasks sample into `Bsync.Server.SqlServer.Workflows`. Update the
   namespace and give each receiver a stable `Identity`.
+- **IndexedDB replica 4 → 5** (P10): a base, pending payload or observed copy equal to the current document is flagged
+  instead of stored again. No data is rewritten; records written by 0.6.0 are smaller. The version change closes tabs
+  still running an older application ("outdated", reload them), which would read a flagged base as missing.
 - **Browser blob database 1/2 → 3** (builds a capacity ledger first). Older modules refuse it, so close older tabs
   first. Existing content stays readable. Where a session refuses Blob persistence, objects above 16 MiB cannot complete
   (partials are kept).

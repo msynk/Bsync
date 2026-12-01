@@ -468,6 +468,28 @@ public sealed class IndexedDbBrowserTests(BrowserFixture fixture)
         Assert.Equal(["kept:1048576", "completed:True", $"size:{2 * 1024 * 1024}"], resumed);
     }
 
+    [Theory(DisplayName = "P10: IndexedDB stores a base and an observed copy equal to the current document once (schema 5)")]
+    [MemberData(nameof(Browsers))]
+    public async Task SameAsCurrentDocumentsAreStoredOnce(string browser)
+    {
+        var (context, page) = await NewDeviceAsync(browser);
+        await using var _ = context;
+        var database = Unique("p10");
+
+        var read = await page.CallAsync("SameAsCurrentRecord", database);
+        var stored = await page.Page.EvaluateAsync<string>("""
+            async name => {
+              const db = await new Promise((resolve, reject) => { const r = indexedDB.open(name); r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error); });
+              const record = await new Promise((resolve, reject) => { const r = db.transaction('records').objectStore('records').get(['p10', 'd1']); r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error); });
+              db.close();
+              return `${db.version}|${record.base ?? 'none'}|${record.baseSame}|${record.observed ?? 'none'}|${record.observedSame}`;
+            }
+            """, database);
+
+        Assert.Equal("same|same|same|True", read);
+        Assert.Equal("5|none|true|none|true", stored);
+    }
+
     [Theory(DisplayName = "P14: the orchestration store keeps one connection per database instead of opening it for every call")]
     [MemberData(nameof(Browsers))]
     public async Task OrchestrationStoreReusesItsConnection(string browser)
@@ -932,7 +954,7 @@ public sealed class IndexedDbBrowserTests(BrowserFixture fixture)
         var newTab = await HarnessPage.OpenAsync(context, fixture.BaseAddress);
         Assert.Equal("ok", await oldTab.CallAsync("OpenReplica", database, "old"));
 
-        // Any version above the current schema (4) stands in for a newer application.
+        // Any version above the current schema (5) stands in for a newer application.
         var upgrade = await newTab.Page.EvaluateAsync<string>(
             """
             name => new Promise(resolve => {
@@ -949,7 +971,7 @@ public sealed class IndexedDbBrowserTests(BrowserFixture fixture)
         Assert.Equal("error:store:outdated", await oldTab.CallAsync("OpenReplica", database, "old"));
     }
 
-    [Theory(DisplayName = "I01 I17: a schema 1 browser database with pending work upgrades to the current schema (4) and still uploads it once")]
+    [Theory(DisplayName = "I01 I17: a schema 1 browser database with pending work upgrades to the current schema (5) and still uploads it once")]
     [MemberData(nameof(Browsers))]
     public async Task SchemaOneUpgradeKeepsPendingWork(string browser)
     {
@@ -1002,7 +1024,7 @@ public sealed class IndexedDbBrowserTests(BrowserFixture fixture)
         Assert.Equal(1, (await page.SyncAsync()).Pushed);
         Assert.Equal("written by schema 1", fixture.Authority.Server.Snapshot().Single().Title);
         Assert.Equal(1, fixture.Authority.Server.ReceiptCount);
-        Assert.Equal(4, await page.Page.EvaluateAsync<int>(
+        Assert.Equal(5, await page.Page.EvaluateAsync<int>(
             "name => new Promise(ok => { const r = indexedDB.open(name); r.onsuccess = () => { const v = r.result.version; r.result.close(); ok(v); }; })",
             database));
     }

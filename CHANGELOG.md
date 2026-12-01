@@ -59,8 +59,24 @@ User-visible changes per release. Pre-1.0: a minor release may break, a patch re
   `key-locked`) instead of failing it for good; an unexpected exception is recorded on its job (`unexpected-error`,
   retried with backoff, failed after five attempts) instead of leaving it `Running` and making `DrainAsync` throw. New
   `BlobTransferManager.ListAsync(state)` and `ResumeCredentialWaitsAsync()` (call it after the host renewed credentials).
-- **IndexedDB skips unused results (P10, part):** a write whose result the engine ignores (push acknowledgements) is
-  no longer deserialized again after commit, and an unchanged record is not deserialized twice.
+- **Handing a document away ends clean (A4):** a push request may now carry `features`; a replica that sends `removals`
+  gets a write that removes its own read access answered `accepted` with the version and without a document, and drops
+  its copy (a later local edit is hidden and parked, like a pulled removal). Replicas that do not send the feature get
+  `rejected`/`forbidden` as before. All three authorities implement it.
+- **Deterministic failures reject one operation (A3):** when a `Validator`, a `CanWrite` hook or a write handler throws,
+  or the stored version of the document cannot be deserialized, that operation is rejected with `server-error` or
+  `invalid-document` (new `PushErrorCodes`) and the rest of the batch commits. SQL Server rolls the handler's writes
+  back to the operation's savepoint. Before, the whole push failed with a retryable 503 and the replica resent the same
+  batch forever. Database, I/O and timeout failures still answer 503. Failures are counted in
+  `bsync.authority.operation_failures` and recorded on the current activity. A handler that should be retried must
+  throw an infrastructure exception or return `RetryLater`.
+- **Tasks sample releases attachment pins (B4):** once the server accepted a task, its attachments are unpinned, so the
+  cache can evict them under pressure and download them again on demand.
+- **IndexedDB stores clean records once (P10, part):** schema 5 flags a base, pending payload or observed copy equal to
+  the current document (`baseSame`, `payloadSame`, `observedSame`) instead of storing, and in an encrypted database
+  sealing, it again; reading shares the current document's copy. Existing records are unchanged; tabs of an older
+  application are closed as outdated by the version change. A write whose result the engine ignores (push
+  acknowledgements) is no longer deserialized again, and an unchanged record is not deserialized twice.
 - **SQLite push path allocates half as much (P13):** about 24 KB per pushed document instead of 47 KB (the in-memory
   store needs about 14 KB); pushing 10,000 queued writes went from about 2.4 s to 1.1 s on the benchmark machine.
   `UpdateAsync` reads and writes records through raw SQLite statements on its transaction, deserializing documents from

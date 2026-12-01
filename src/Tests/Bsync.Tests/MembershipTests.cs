@@ -36,6 +36,24 @@ public sealed class MembershipTests
     private static TestReplica Replica(InMemorySyncServerRef server, string user) =>
         new(server, user, physicalClock: SystemPhysicalClock.Instance, transport: _ => new InProcessTransport<Note>(server.Server, User(user)));
 
+    [Fact(DisplayName = "A4: handing a document away from oneself ends clean: accepted on the server, removed from the device")]
+    public async Task HandingAwayEndsClean()
+    {
+        var server = Server();
+        var alice = Replica(server, "alice");
+        await alice.Engine.WriteAsync(new Note { Id = "task", Title = "report", Body = "alice,bob" });
+        await alice.Engine.SyncAsync();
+
+        await alice.Engine.WriteAsync(new Note { Id = "task", Title = "report", Body = "bob" });
+        var result = await alice.Engine.SyncAsync();
+
+        Assert.Equal((1, 0), (result.Pushed, result.Rejected));
+        Assert.Null(await alice.Engine.GetAsync("task")); // the copy left the device
+        Assert.Equal(0, await alice.Engine.CountDirtyAsync());
+        var onServer = await server.Server.GetAsync(User("bob"), "task");
+        Assert.Equal(("bob", 2L), (onServer!.Document.Body, onServer.Version));
+    }
+
     [Fact(DisplayName = "C1 I05 I11: two readers editing one shared document get a real conflict")]
     public async Task SharedDocumentConflicts()
     {

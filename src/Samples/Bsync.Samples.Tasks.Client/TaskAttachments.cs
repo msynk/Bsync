@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using Bsync.Blazor.Blobs;
 using Bsync.Blazor.IndexedDb;
 using Bsync.Blobs;
+using Bsync.Client;
 using Microsoft.JSInterop;
 
 namespace Bsync.Samples.Tasks.Client;
@@ -19,6 +20,7 @@ public sealed class TaskAttachments(SignIn session, Uri server) : IAsyncDisposab
 
     private readonly ConcurrentDictionary<string, bool> _uploaded = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, bool> _credentialChecks = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, bool> _released = new(StringComparer.Ordinal);
     private ManagedBlobCache? _store;
     private HttpBlobTransfer? _transfer;
     private BlobTransferManager? _jobs;
@@ -42,6 +44,7 @@ public sealed class TaskAttachments(SignIn session, Uri server) : IAsyncDisposab
         _jobs.Changed += () => Changed?.Invoke();
         _uploaded.Clear();
         _credentialChecks.Clear();
+        _released.Clear();
     }
 
     private ManagedBlobCache Store => _store ?? throw new InvalidOperationException("Sign in first.");
@@ -114,6 +117,36 @@ public sealed class TaskAttachments(SignIn session, Uri server) : IAsyncDisposab
             }
         }
         return await _jobs!.EnsureUploadsAsync(prerequisites, TimeSpan.FromSeconds(20), cancellationToken);
+    }
+
+    /// <summary>
+    /// Releases this device's pins on the attachments of <paramref name="task"/> once the server accepted the task (B4):
+    /// the task was pushed only after the server held every attachment, so the bytes may now leave the cache under
+    /// capacity pressure and be downloaded again on demand. Until then the pin keeps them for the upload.
+    /// </summary>
+    public async Task ReleaseAcceptedAsync(TaskDocument task, SyncItemStatus? status, CancellationToken cancellationToken = default)
+    {
+        if (_store is null || status?.State != SyncItemState.Synced)
+        {
+            return;
+        }
+
+        foreach (var attachment in task.Attachments)
+        {
+            var owner = "attachment/" + attachment.Id;
+            if (_released.ContainsKey(owner))
+            {
+                continue;
+            }
+
+            // Only this device's own imports are pinned; reading first avoids recording entries for remote attachments.
+            if ((await _store.GetEntryAsync(attachment.Sha256, cancellationToken)).Owners.Contains(owner, StringComparer.Ordinal))
+            {
+                await _store.UnpinAsync(attachment.Sha256, owner, cancellationToken);
+            }
+
+            _released[owner] = true;
+        }
     }
 
     public async ValueTask DisposeAsync()

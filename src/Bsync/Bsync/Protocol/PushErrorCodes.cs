@@ -50,4 +50,13 @@ public static class PushErrorCodes
     /// never applied. Make the document smaller, then retry it.
     /// </summary>
     public const string PayloadTooLarge = "payload-too-large";
+
+    /// <summary>
+    /// The server's application code failed on this operation (a validator, an authorization hook or a write handler
+    /// threw), A3. Retrying the same operation fails the same way: the replica parks it; fix the server, then retry.
+    /// </summary>
+    public const string ServerError = "server-error";
+
+    /// <summary>The stored version of the document cannot be read by the server (A3). The replica parks the operation.</summary>
+    public const string InvalidDocument = "invalid-document";
 }

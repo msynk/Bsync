@@ -426,6 +426,24 @@ public static partial class Harness
         return string.Join(" ;; ", steps);
     }
 
+    /// <summary>P10: a clean record's base equal to its current document is flagged, not stored twice, and reads back.</summary>
+    [JSInvokable(nameof(SameAsCurrentRecord))]
+    public static async Task<string> SameAsCurrentRecord(string database)
+    {
+        var store = await IndexedDbLocalStore<ConformanceDocument>.OpenAsync(
+            _js, new IndexedDbStoreOptions { DatabaseName = database, Collection = "p10" }, ConformanceJsonContext.Default.ConformanceDocument);
+        var document = new ConformanceDocument { Id = "d1", Title = "same", UpdatedAt = new Bsync.Clocks.HlcTimestamp(5, 0, "n") };
+        await store.UpdateAsync([new RecordUpdate<ConformanceDocument>("d1", _ => new SyncRecord<ConformanceDocument>(document, document, IsDirty: false)
+        {
+            BaseVersion = 7,
+            Observed = new ConformanceDocument { Id = "d1", Title = "same", UpdatedAt = new Bsync.Clocks.HlcTimestamp(5, 0, "n") },
+            ObservedVersion = 7,
+        })]);
+        var read = (await store.GetAsync("d1"))!;
+        await store.DisposeAsync();
+        return $"{read.Current.Title}|{read.Base?.Title}|{read.Observed?.Title}|{ReferenceEquals(read.Current, read.Base)}";
+    }
+
     /// <summary>P14: many orchestration calls on one store, then a second store that outlives the first.</summary>
     [JSInvokable(nameof(OrchestrationRoundTrips))]
     public static async Task<string> OrchestrationRoundTrips(string name, int count)

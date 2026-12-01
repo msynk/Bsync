@@ -315,12 +315,12 @@ public sealed class InMemorySyncServer<TDocument> : ISyncAuthority<TDocument>, I
                     continue;
                 }
 
-                outcomes[i] = Visible(context, Apply(context, operation, documentsInRequest));
+                outcomes[i] = Visible(context, Apply(context, operation, documentsInRequest), request.AcceptsHidden);
             }
 
             foreach (var (group, members) in groups)
             {
-                ApplyGroup(context, group, members, request.Operations, outcomes, documentsInRequest);
+                ApplyGroup(context, group, members, request.Operations, outcomes, documentsInRequest, request.AcceptsHidden);
             }
         }
 
@@ -505,11 +505,16 @@ public sealed class InMemorySyncServer<TDocument> : ISyncAuthority<TDocument>, I
         }
     }
 
-    /// <summary>Never reveals a document the caller may not read, whether the outcome is fresh or replayed.</summary>
-    private PushOutcome<TDocument> Visible(SyncCallContext context, PushOutcome<TDocument> outcome) =>
+    /// <summary>
+    /// Never reveals a document the caller may not read, whether the outcome is fresh or replayed. An accepted write that
+    /// removed the caller's own access stays accepted, without its document, for a replica that understands it (A4).
+    /// </summary>
+    private PushOutcome<TDocument> Visible(SyncCallContext context, PushOutcome<TDocument> outcome, bool acceptsHidden) =>
         outcome.Document is { } document
         && ((_options.CanRead is { } canRead && !canRead(context, document)) || !MayRead(context, document.Id))
-            ? PushOutcome<TDocument>.Rejected(outcome.OperationId, PushErrorCodes.Forbidden) with { IsDuplicate = outcome.IsDuplicate }
+            ? acceptsHidden && outcome.Kind == PushOutcomeKind.Accepted
+                ? outcome with { Document = null }
+                : PushOutcome<TDocument>.Rejected(outcome.OperationId, PushErrorCodes.Forbidden) with { IsDuplicate = outcome.IsDuplicate }
             : outcome;
 
     /// <summary>With membership, whether the caller is among the current readers of <paramref name="id"/>.</summary>
@@ -579,7 +584,7 @@ public sealed class InMemorySyncServer<TDocument> : ISyncAuthority<TDocument>, I
     /// them would be accepted. Otherwise the members that failed keep their outcome and the others get
     /// <see cref="PushOutcomeKind.RetryLater"/> with <see cref="PushErrorCodes.GroupAborted"/> and no receipt.
     /// </summary>
-    private void ApplyGroup(SyncCallContext context, string group, List<int> members, IReadOnlyList<PushOperation<TDocument>> operations, PushOutcome<TDocument>[] outcomes, HashSet<string> documentsInRequest)
+    private void ApplyGroup(SyncCallContext context, string group, List<int> members, IReadOnlyList<PushOperation<TDocument>> operations, PushOutcome<TDocument>[] outcomes, HashSet<string> documentsInRequest, bool acceptsHidden)
     {
         var invalid = !SyncIds.IsValid(group) || members.Any(i => operations[i].GroupSize != members.Count);
         foreach (var i in members)
@@ -635,7 +640,7 @@ public sealed class InMemorySyncServer<TDocument> : ISyncAuthority<TDocument>, I
                 outcome = PushOutcome<TDocument>.RetryLater(operation.OperationId, PushErrorCodes.GroupAborted, "Another change of the same group was not accepted.");
             }
 
-            outcomes[members[m]] = Visible(context, outcome);
+            outcomes[members[m]] = Visible(context, outcome, acceptsHidden);
         }
     }
 
@@ -699,13 +704,25 @@ public sealed class InMemorySyncServer<TDocument> : ISyncAuthority<TDocument>, I
             return PushOutcome<TDocument>.Rejected(opId, PushErrorCodes.BaseExpired, "The document no longer exists on the server.");
         }
 
-        if ((_options.CanWrite is { } canWrite && !canWrite(context, operation, current is null ? null : _clone(current.Document)))
-            || (current is not null && !MayRead(context, id)))
+        // A3: application hooks that throw reject this operation only.
+        bool permitted;
+        string? invalid;
+        try
+        {
+            permitted = _options.CanWrite is not { } canWrite || canWrite(context, operation, current is null ? null : _clone(current.Document));
+            invalid = permitted ? _options.Validator?.Invoke(context, operation, current is null ? null : _clone(current.Document)) : null;
+        }
+        catch (Exception failure) when (OperationFailures.IsDeterministic(failure))
+        {
+            return OperationFailures.Reject<TDocument>(opId, PushErrorCodes.ServerError, failure);
+        }
+
+        if (!permitted || (current is not null && !MayRead(context, id)))
         {
             return PushOutcome<TDocument>.Rejected(opId, PushErrorCodes.Forbidden);
         }
 
-        if (_options.Validator?.Invoke(context, operation, current is null ? null : _clone(current.Document)) is { } error)
+        if (invalid is { } error)
         {
             return PushOutcome<TDocument>.Rejected(opId, error);
         }
@@ -723,8 +740,20 @@ public sealed class InMemorySyncServer<TDocument> : ISyncAuthority<TDocument>, I
             // side effects to undo. It runs under the server's lock, so it must complete synchronously.
             var stored = current is null ? null : new StoredDocument<TDocument>(_clone(current.Document), current.Version);
             var write = new SyncWriteContext<TDocument>(context, operation with { Document = _clone(operation.Document) }, stored, null, null);
-            var decision = handler.HandleAsync(write, CancellationToken.None).AsTask().GetAwaiter().GetResult()
-                ?? throw new InvalidOperationException("The write handler returned no decision.");
+            SyncWriteDecision<TDocument>? decision;
+            try
+            {
+                decision = handler.HandleAsync(write, CancellationToken.None).AsTask().GetAwaiter().GetResult();
+            }
+            catch (Exception failure) when (OperationFailures.IsDeterministic(failure))
+            {
+                return OperationFailures.Reject<TDocument>(opId, PushErrorCodes.ServerError, failure);
+            }
+
+            if (decision is null)
+            {
+                return OperationFailures.Reject<TDocument>(opId, PushErrorCodes.ServerError, new InvalidOperationException("The write handler returned no decision."));
+            }
             switch (decision.Kind)
             {
                 case SyncWriteDecisionKind.Accept:

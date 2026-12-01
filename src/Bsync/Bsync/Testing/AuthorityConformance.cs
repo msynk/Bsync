@@ -154,6 +154,37 @@ public static class AuthorityConformance
             Check.Equal(0, (await PullAll(client)).Count);
         }),
 
+        new("Authority A3: a validator that throws rejects its operation with server-error; the rest of the batch commits", AuthorityCapabilities.None, async driver =>
+        {
+            await using var authority = await CreateAsync(driver, validator: (_, op, _) => op.Document.Title == "boom" ? throw new InvalidOperationException("validator bug") : null);
+            var client = authority.Connect(SyncCallContext.Anonymous);
+
+            var outcomes = await Push(client, Op("o1", "a", null), Op("o2", "b", null, "boom"), Op("o3", "c", null));
+            var replay = (await Push(client, Op("o2", "b", null, "boom")))[0];
+
+            Check.Sequence([PushOutcomeKind.Accepted, PushOutcomeKind.Rejected, PushOutcomeKind.Accepted], outcomes.Select(o => o.Kind));
+            Check.Equal(PushErrorCodes.ServerError, outcomes[1].ErrorCode);
+            Check.Equal((PushOutcomeKind.Rejected, PushErrorCodes.ServerError), (replay.Kind, replay.ErrorCode));
+            Check.Sequence(["a", "c"], (await PullAll(client)).Select(c => c.Document.Id).Order(StringComparer.Ordinal));
+        }),
+
+        new("Authority A4: a write that removes the caller's own read access is accepted without the document when the replica understands removals", AuthorityCapabilities.None, async driver =>
+        {
+            await using var authority = await CreateAsync(driver, membership: true);
+            var alice = authority.Connect(User("alice"));
+            var created = (await Push(alice, Op("o1", "doc", null, "x|alice,bob")))[0];
+
+            var handedAway = (await alice.PushAsync(new PushRequest<ConformanceDocument>([Op("o2", "doc", created.Version, "x|bob")]) { Features = [SyncFeatures.Removals] }))
+                .Outcomes.Single();
+            var oldReplica = (await alice.PushAsync(new PushRequest<ConformanceDocument>([Op("o3", "other", null, "y|bob")]))).Outcomes.Single();
+
+            Check.Equal(PushOutcomeKind.Accepted, handedAway.Kind);
+            Check.Null(handedAway.Document);
+            Check.True(handedAway.Version > created.Version);
+            Check.Equal((PushOutcomeKind.Rejected, PushErrorCodes.Forbidden), (oldReplica.Kind, oldReplica.ErrorCode)); // no feature: as before
+            Check.Equal("x|bob", (await authority.Connect(User("bob")).PullAsync(new PullRequest(Checkpoint.Start, 10))).Changes.Single(c => c.Document.Id == "doc").Document.Title);
+        }),
+
         new("Authority I06 I10: the feed pages every committed document once, latest version, tombstones included", AuthorityCapabilities.None, async driver =>
         {
             await using var authority = await CreateAsync(driver);

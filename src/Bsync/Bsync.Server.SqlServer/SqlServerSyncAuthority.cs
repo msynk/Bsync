@@ -260,7 +260,7 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
 
         var outcomes = await InTransactionAsync(
             transaction,
-            (connection, active) => PushCoreAsync(connection, active, context, request.Operations, cancellationToken),
+            (connection, active) => PushCoreAsync(connection, active, context, request.Operations, request.AcceptsHidden, cancellationToken),
             cancellationToken).ConfigureAwait(false);
 
         var committed = request.Operations
@@ -613,6 +613,7 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
         SqlTransaction transaction,
         SyncCallContext context,
         IReadOnlyList<PushOperation<TDocument>> operations,
+        bool acceptsHidden,
         CancellationToken cancellationToken)
     {
         var (feed, sequence, purgedThrough) = await LockFeedAsync(connection, transaction, context.Scope, cancellationToken).ConfigureAwait(false);
@@ -629,7 +630,7 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
                 continue;
             }
 
-            outcomes[i] = Visible(context, await ApplyAsync(write, operations[i], inRequest, cancellationToken).ConfigureAwait(false));
+            outcomes[i] = Visible(context, acceptsHidden, await ApplyAsync(write, operations[i], inRequest, cancellationToken).ConfigureAwait(false));
         }
 
         // Dependency groups (protocol §4.1): all members commit, or none. A savepoint undoes the members' writes, receipts
@@ -659,7 +660,7 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
             {
                 for (var m = 0; m < members.Count; m++)
                 {
-                    outcomes[members[m]] = Visible(context, decided[m]);
+                    outcomes[members[m]] = Visible(context, acceptsHidden, decided[m]);
                 }
 
                 continue;
@@ -680,7 +681,7 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
                     await StoreReceiptAsync(write, operation, Serialize(operation.Document), outcome, cancellationToken).ConfigureAwait(false);
                 }
 
-                outcomes[members[m]] = Visible(context, outcome);
+                outcomes[members[m]] = Visible(context, acceptsHidden, outcome);
             }
         }
 
@@ -1099,7 +1100,14 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
             await using var reader = await read.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
             if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                current = new StoredDocument<TDocument>(Deserialize(reader.GetString(1)), reader.GetInt64(0));
+                try
+                {
+                    current = new StoredDocument<TDocument>(Deserialize(reader.GetString(1)), reader.GetInt64(0));
+                }
+                catch (Exception failure) when (failure is JsonException or InvalidOperationException or NotSupportedException)
+                {
+                    return OperationFailures.Reject<TDocument>(opId, PushErrorCodes.InvalidDocument, failure); // A3
+                }
             }
         }
 
@@ -1115,12 +1123,25 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
             return PushOutcome<TDocument>.Rejected(opId, PushErrorCodes.Forbidden);
         }
 
-        if (_options.CanWrite is { } canWrite && !canWrite(write.Context, operation, current?.Document))
+        // A3: application hooks that throw reject this operation only.
+        bool permitted;
+        string? invalid;
+        try
+        {
+            permitted = _options.CanWrite is not { } canWrite || canWrite(write.Context, operation, current?.Document);
+            invalid = permitted ? _options.Validator?.Invoke(write.Context, operation, current?.Document) : null;
+        }
+        catch (Exception failure) when (OperationFailures.IsDeterministic(failure))
+        {
+            return OperationFailures.Reject<TDocument>(opId, PushErrorCodes.ServerError, failure);
+        }
+
+        if (!permitted)
         {
             return PushOutcome<TDocument>.Rejected(opId, PushErrorCodes.Forbidden);
         }
 
-        if (_options.Validator?.Invoke(write.Context, operation, current?.Document) is { } error)
+        if (invalid is { } error)
         {
             return PushOutcome<TDocument>.Rejected(opId, error);
         }
@@ -1136,8 +1157,18 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
             write.Transaction.Save(OperationSavepoint);
             var offered = operation with { Document = Deserialize(json) };
             var stored = current is null ? null : new StoredDocument<TDocument>(Deserialize(Serialize(current.Document)), current.Version);
-            var decision = await handler.HandleAsync(new SyncWriteContext<TDocument>(write.Context, offered, stored, write.Connection, write.Transaction), cancellationToken).ConfigureAwait(false)
-                ?? throw new InvalidOperationException("The write handler returned no decision.");
+            SyncWriteDecision<TDocument>? decision;
+            try
+            {
+                decision = await handler.HandleAsync(new SyncWriteContext<TDocument>(write.Context, offered, stored, write.Connection, write.Transaction), cancellationToken).ConfigureAwait(false)
+                    ?? throw new InvalidOperationException("The write handler returned no decision.");
+            }
+            catch (Exception failure) when (OperationFailures.IsDeterministic(failure))
+            {
+                // A3: undo whatever the handler wrote, and reject this operation only.
+                write.Transaction.Rollback(OperationSavepoint);
+                return OperationFailures.Reject<TDocument>(opId, PushErrorCodes.ServerError, failure);
+            }
             switch (decision.Kind)
             {
                 case SyncWriteDecisionKind.Accept:
@@ -1281,11 +1312,14 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
         }
     }
 
-    private PushOutcome<TDocument> Visible(SyncCallContext context, PushOutcome<TDocument> outcome) =>
+    /// <summary>Never reveals a document the caller may not read; see <c>PushRequest.Features</c> for A4.</summary>
+    private PushOutcome<TDocument> Visible(SyncCallContext context, bool acceptsHidden, PushOutcome<TDocument> outcome) =>
         outcome.Document is { } document
         && ((_options.CanRead is { } canRead && !canRead(context, document))
             || (_options.PrincipalKey is { } principalKey && (principalKey(context) is not { } key || !_options.Readers!(document).Contains(key, StringComparer.Ordinal))))
-            ? PushOutcome<TDocument>.Rejected(outcome.OperationId, PushErrorCodes.Forbidden) with { IsDuplicate = outcome.IsDuplicate }
+            ? acceptsHidden && outcome.Kind == PushOutcomeKind.Accepted
+                ? outcome with { Document = null } // A4: committed, but no longer readable by this caller
+                : PushOutcome<TDocument>.Rejected(outcome.OperationId, PushErrorCodes.Forbidden) with { IsDuplicate = outcome.IsDuplicate }
             : outcome;
 
     private string Serialize(TDocument document) => JsonSerializer.Serialize(document, _options.DocumentType);

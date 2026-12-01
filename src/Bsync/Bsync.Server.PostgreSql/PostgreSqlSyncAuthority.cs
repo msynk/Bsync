@@ -172,7 +172,7 @@ public sealed class PostgreSqlSyncAuthority<TDocument> : ISyncAuthority<TDocumen
         List<PushOutcome<TDocument>> outcomes;
         try
         {
-            outcomes = await PushCoreAsync(context, request.Operations, cancellationToken).ConfigureAwait(false);
+            outcomes = await PushCoreAsync(context, request.Operations, request.AcceptsHidden, cancellationToken).ConfigureAwait(false);
         }
         catch (NpgsqlException error) when (error.IsTransient || error is PostgresException { SqlState: PostgresErrorCodes.SerializationFailure or PostgresErrorCodes.DeadlockDetected })
         {
@@ -193,7 +193,7 @@ public sealed class PostgreSqlSyncAuthority<TDocument> : ISyncAuthority<TDocumen
         return new PushResult<TDocument>(outcomes);
     }
 
-    private async Task<List<PushOutcome<TDocument>>> PushCoreAsync(SyncCallContext context, IReadOnlyList<PushOperation<TDocument>> operations, CancellationToken cancellationToken)
+    private async Task<List<PushOutcome<TDocument>>> PushCoreAsync(SyncCallContext context, IReadOnlyList<PushOperation<TDocument>> operations, bool acceptsHidden, CancellationToken cancellationToken)
     {
         await using var connection = await _source.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
@@ -222,7 +222,7 @@ public sealed class PostgreSqlSyncAuthority<TDocument> : ISyncAuthority<TDocumen
                 continue;
             }
 
-            outcomes[i] = Visible(context, await ApplyAsync(connection, transaction, context, operations[i], inRequest, purgedThrough, () => ++sequence, cancellationToken).ConfigureAwait(false));
+            outcomes[i] = Visible(context, acceptsHidden, await ApplyAsync(connection, transaction, context, operations[i], inRequest, purgedThrough, () => ++sequence, cancellationToken).ConfigureAwait(false));
         }
 
         // Dependency groups (protocol §4.1): all members commit, or none. A savepoint undoes the members' writes and
@@ -253,7 +253,7 @@ public sealed class PostgreSqlSyncAuthority<TDocument> : ISyncAuthority<TDocumen
                 await transaction.ReleaseAsync("bs_group", cancellationToken).ConfigureAwait(false);
                 for (var m = 0; m < members.Count; m++)
                 {
-                    outcomes[members[m]] = Visible(context, decided[m]);
+                    outcomes[members[m]] = Visible(context, acceptsHidden, decided[m]);
                 }
 
                 continue;
@@ -274,7 +274,7 @@ public sealed class PostgreSqlSyncAuthority<TDocument> : ISyncAuthority<TDocumen
                     await StoreReceiptAsync(connection, transaction, context, operation, outcome, cancellationToken).ConfigureAwait(false);
                 }
 
-                outcomes[members[m]] = Visible(context, outcome);
+                outcomes[members[m]] = Visible(context, acceptsHidden, outcome);
             }
         }
 
@@ -392,7 +392,14 @@ public sealed class PostgreSqlSyncAuthority<TDocument> : ISyncAuthority<TDocumen
             await using var reader = await read.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
             if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                current = new StoredDocument<TDocument>(Deserialize(reader.GetString(1)), reader.GetInt64(0));
+                try
+                {
+                    current = new StoredDocument<TDocument>(Deserialize(reader.GetString(1)), reader.GetInt64(0));
+                }
+                catch (Exception failure) when (failure is JsonException or InvalidOperationException or NotSupportedException)
+                {
+                    return OperationFailures.Reject<TDocument>(opId, PushErrorCodes.InvalidDocument, failure); // A3
+                }
             }
         }
 
@@ -401,7 +408,18 @@ public sealed class PostgreSqlSyncAuthority<TDocument> : ISyncAuthority<TDocumen
             return PushOutcome<TDocument>.Rejected(opId, PushErrorCodes.BaseExpired, "The document no longer exists on the server.");
         }
 
-        if (_options.CanWrite is { } canWrite && !canWrite(context, operation, current?.Document))
+        // A3: application hooks that throw reject this operation only.
+        bool permitted;
+        try
+        {
+            permitted = _options.CanWrite is not { } canWrite || canWrite(context, operation, current?.Document);
+        }
+        catch (Exception failure) when (OperationFailures.IsDeterministic(failure))
+        {
+            return OperationFailures.Reject<TDocument>(opId, PushErrorCodes.ServerError, failure);
+        }
+
+        if (!permitted)
         {
             return PushOutcome<TDocument>.Rejected(opId, PushErrorCodes.Forbidden);
         }
@@ -413,7 +431,17 @@ public sealed class PostgreSqlSyncAuthority<TDocument> : ISyncAuthority<TDocumen
             return PushOutcome<TDocument>.Rejected(opId, PushErrorCodes.Forbidden);
         }
 
-        if (_options.Validator?.Invoke(context, operation, current?.Document) is { } error)
+        string? invalid;
+        try
+        {
+            invalid = _options.Validator?.Invoke(context, operation, current?.Document);
+        }
+        catch (Exception failure) when (OperationFailures.IsDeterministic(failure))
+        {
+            return OperationFailures.Reject<TDocument>(opId, PushErrorCodes.ServerError, failure);
+        }
+
+        if (invalid is { } error)
         {
             return PushOutcome<TDocument>.Rejected(opId, error);
         }
@@ -1059,11 +1087,14 @@ public sealed class PostgreSqlSyncAuthority<TDocument> : ISyncAuthority<TDocumen
             ?? throw new InvalidOperationException("The Bsync schema has no epoch.");
     }
 
-    private PushOutcome<TDocument> Visible(SyncCallContext context, PushOutcome<TDocument> outcome) =>
+    /// <summary>Never reveals a document the caller may not read; see <c>PushRequest.Features</c> for A4.</summary>
+    private PushOutcome<TDocument> Visible(SyncCallContext context, bool acceptsHidden, PushOutcome<TDocument> outcome) =>
         outcome.Document is { } document
         && ((_options.CanRead is { } canRead && !canRead(context, document))
             || (_options.PrincipalKey is { } principalKey && (principalKey(context) is not { } key || !_options.Readers!(document).Contains(key, StringComparer.Ordinal))))
-            ? PushOutcome<TDocument>.Rejected(outcome.OperationId, PushErrorCodes.Forbidden) with { IsDuplicate = outcome.IsDuplicate }
+            ? acceptsHidden && outcome.Kind == PushOutcomeKind.Accepted
+                ? outcome with { Document = null } // A4: committed, but no longer readable by this caller
+                : PushOutcome<TDocument>.Rejected(outcome.OperationId, PushErrorCodes.Forbidden) with { IsDuplicate = outcome.IsDuplicate }
             : outcome;
 
     private string Serialize(TDocument document) => JsonSerializer.Serialize(document, _options.DocumentType);

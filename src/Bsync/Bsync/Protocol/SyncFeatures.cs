@@ -17,7 +17,8 @@ public static class SyncFeatures
 
     /// <summary>
     /// Documents that leave the caller's view are listed in <see cref="PullResult{TDocument}.Removals"/> instead of forcing a
-    /// <c>scope-changed</c> reset (ADR-015). A replica asks for it in <see cref="PullRequest.Features"/>.
+    /// <c>scope-changed</c> reset (ADR-015). A replica asks for it in <see cref="PullRequest.Features"/>, and in
+    /// <see cref="PushRequest{TDocument}.Features"/> to have a write that removes its own access accepted without a document (A4).
     /// </summary>
     public const string Removals = "removals";
 

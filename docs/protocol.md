@@ -141,6 +141,10 @@ Replicas MUST store and return it verbatim and MUST NOT parse or construct it.
 A request MUST contain at most one operation per document id. Operations without a `group` are
 **independent**: there is no batch atomicity, and the authority MAY accept some and not others.
 
+A request MAY carry `features` (array of strings) naming what the replica understands in the response. With
+`"removals"`, a write that removed the caller's own read access is answered `accepted` with `version` and without
+`document`, and the replica drops its copy (A4); without it, such a write is answered `rejected` with `forbidden`.
+
 ### 3.4 Push response
 
 ```json
@@ -152,7 +156,7 @@ A request MUST contain at most one operation per document id. Operations without
 | `operationId` | always | The operation this outcome answers. |
 | `kind` | always | `accepted`, `conflict`, `rejected` or `retry-later`. Decoders MUST reject other values and numbers. |
 | `version` | `accepted`, `conflict` | The version after acceptance, or the current version on conflict. |
-| `document` | `accepted`, `conflict` | The authoritative state after acceptance, or the current state on conflict. |
+| `document` | `accepted`, `conflict` | The authoritative state after acceptance, or the current state on conflict. Absent from an `accepted` outcome only when the request sent `"removals"` and the write removed the caller's read access. |
 | `errorCode` | `rejected`, `retry-later` | Machine-readable reason (section 7). |
 | `message` | optional | Human-readable detail. Not localized. |
 | `arguments` | optional | An object of string values that complete `errorCode` for a UI, for example `{ "max": "200" }`. Keys are chosen by the authority and stable like codes. A replayed outcome carries the same arguments. Replicas that do not know the member ignore it. |
@@ -304,6 +308,9 @@ start is an error and is not retried.
 | `operation-id-reused` | outcome | Same id, different request. | Park; indicates a replica bug. |
 | `clock-skew` | outcome | Origin timestamp too far in the future. | Park until a new edit with a correct clock. |
 | `forbidden` | outcome | Not authorized for this write. | Park. |
+| (accepted, no `document`) | outcome | With `features: ["removals"]` in the push request: the write committed but removed the caller's read access (A4). | Drop the clean copy; hide a later local edit. |
+| `server-error` | outcome | The server's application code failed on this operation; retrying it fails the same way. | Park; retry after the server is fixed. |
+| `invalid-document` | outcome | The server cannot read its stored version of the document. | Park. |
 | `unavailable` | outcome (`retry-later`) | Temporarily unable to decide. | Resend later. |
 | `base-expired` | outcome | The base version is at or below the retention horizon and the document no longer exists. | Park; forget the base, so a new edit recreates the document (section 4). |
 | `group-aborted` | outcome (`retry-later`) | Another member of the same dependency group was not accepted. | Keep pending; resend with the group (section 4.1). |

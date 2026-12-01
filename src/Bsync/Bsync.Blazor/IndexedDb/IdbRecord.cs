@@ -70,6 +70,15 @@ internal sealed class IdbRecord
 
     /// <summary>Encoded keys of the declared indexes (ADR-018), by index name.</summary>
     public Dictionary<string, string>? IndexKeys { get; set; }
+
+    /// <summary>The base is the current document and is not stored again (schema 5, P10).</summary>
+    public bool BaseSame { get; set; }
+
+    /// <summary>The pending payload is the current document and is not stored again (schema 5, P10).</summary>
+    public bool PayloadSame { get; set; }
+
+    /// <summary>The observed document is the current document and is not stored again (schema 5, P10).</summary>
+    public bool ObservedSame { get; set; }
 }
 
 /// <summary>A live record as read for an index rebuild.</summary>

@@ -533,25 +533,41 @@ public sealed partial class IndexedDbLocalStore<TDocument> : ILocalStore<TDocume
     private List<SyncRecord<TDocument>> ToRecords(string json) =>
         JsonSerializer.Deserialize(json, IdbJsonContext.Default.ListIdbRecord)!.Select(ToRecord).ToList();
 
-    private IdbRecord ToDto(SyncRecord<TDocument> record) => new()
+    private IdbRecord ToDto(SyncRecord<TDocument> record)
+    {
+        // A clean record's base, a fresh pending payload and an acknowledged observed copy usually equal the current
+        // document: they are flagged instead of stored (and sealed) again (P10).
+        var current = Serialize(record.Current);
+        string? Other(TDocument? document) => document is null ? null : ReferenceEquals(document, record.Current) ? current : Serialize(document);
+        var baseJson = Other(record.Base);
+        var payload = Other(record.Pending?.Payload);
+        var observed = Other(record.Observed);
+        var dto = ToDto(record, current);
+        dto.BaseSame = baseJson is not null && baseJson == current;
+        dto.Base = dto.BaseSame ? null : baseJson;
+        dto.PayloadSame = payload is not null && payload == current;
+        dto.PendingPayload = dto.PayloadSame ? null : payload;
+        dto.ObservedSame = observed is not null && observed == current;
+        dto.Observed = dto.ObservedSame ? null : observed;
+        return dto;
+    }
+
+    private IdbRecord ToDto(SyncRecord<TDocument> record, string current) => new()
     {
         Id = record.Current.Id,
-        Current = Serialize(record.Current),
+        Current = current,
         UpdatedAt = record.Current.UpdatedAt.Encode(),
         Deleted = record.Current.Deleted,
-        Base = record.Base is null ? null : Serialize(record.Base),
         BaseVersion = Text(record.BaseVersion),
         IsDirty = record.IsDirty,
         LocalRevision = Text(record.LocalRevision)!,
         PendingId = record.Pending?.OperationId,
         PendingRevision = Text(record.Pending?.Revision),
         PendingBaseVersion = Text(record.Pending?.BaseVersion),
-        PendingPayload = record.Pending is null ? null : Serialize(record.Pending.Payload),
         RejectionRevision = Text(record.Rejection?.Revision),
         RejectionCode = record.Rejection?.ErrorCode,
         RejectionMessage = record.Rejection?.Message,
         RejectionArguments = record.Rejection?.Arguments is { Count: > 0 } arguments ? new Dictionary<string, string>(arguments, StringComparer.Ordinal) : null,
-        Observed = record.Observed is null ? null : Serialize(record.Observed),
         ObservedVersion = Text(record.ObservedVersion),
         Generation = Text(record.Generation)!,
         Missing = record.MissingAfterReset,
@@ -566,20 +582,27 @@ public sealed partial class IndexedDbLocalStore<TDocument> : ILocalStore<TDocume
         IndexKeys = _indexes.Count == 0 || record.Current.Deleted || record.MissingAfterReset ? null : KeysOf(record.Current),
     };
 
-    private SyncRecord<TDocument> ToRecord(IdbRecord dto) =>
-        new(Deserialize(dto.Current), dto.Base is null ? null : Deserialize(dto.Base), dto.IsDirty)
+    private SyncRecord<TDocument> ToRecord(IdbRecord dto)
+    {
+        // Flagged fields share the current document's copy: documents in records are never mutated in place (D9).
+        var current = Deserialize(dto.Current);
+        return ToRecord(dto, current, dto.BaseSame ? current : dto.Base is null ? null : Deserialize(dto.Base));
+    }
+
+    private SyncRecord<TDocument> ToRecord(IdbRecord dto, TDocument current, TDocument? baseDocument) =>
+        new(current, baseDocument, dto.IsDirty)
         {
             BaseVersion = Number(dto.BaseVersion),
             LocalRevision = Number(dto.LocalRevision) ?? 0,
             Pending = dto.PendingId is null
                 ? null
-                : new PendingOperation<TDocument>(dto.PendingId, Number(dto.PendingRevision) ?? 0, Number(dto.PendingBaseVersion), Deserialize(dto.PendingPayload!))
+                : new PendingOperation<TDocument>(dto.PendingId, Number(dto.PendingRevision) ?? 0, Number(dto.PendingBaseVersion), dto.PayloadSame ? current : Deserialize(dto.PendingPayload!))
                 {
                     Group = dto.PendingGroup,
                     GroupSize = dto.PendingGroupSize ?? 0,
                 },
             Rejection = dto.RejectionCode is null ? null : new SyncRejection(Number(dto.RejectionRevision) ?? 0, dto.RejectionCode, dto.RejectionMessage) { Arguments = dto.RejectionArguments },
-            Observed = dto.Observed is null ? null : Deserialize(dto.Observed),
+            Observed = dto.ObservedSame ? current : dto.Observed is null ? null : Deserialize(dto.Observed),
             ObservedVersion = Number(dto.ObservedVersion),
             Generation = Number(dto.Generation) ?? 0,
             MissingAfterReset = dto.Missing,

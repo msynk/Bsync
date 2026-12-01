@@ -175,7 +175,9 @@
         var transfers = new Dictionary<string, BlobTransferState?>(StringComparer.Ordinal);
         foreach (var task in await _tasks!.QueryAsync())
         {
-            items.Add((task, await _tasks.GetItemStatusAsync(task.Id)));
+            var status = await _tasks.GetItemStatusAsync(task.Id);
+            items.Add((task, status));
+            await Attachments.ReleaseAcceptedAsync(task, status); // B4: accepted by the server, so the pins can go
             foreach (var attachment in task.Attachments)
             {
                 transfers[attachment.Sha256] = await Attachments.UploadStateAsync(attachment);

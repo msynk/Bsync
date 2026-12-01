@@ -96,7 +96,7 @@ public sealed class SqlServerWriteHandlerTests : IAsyncLifetime
         var client = Replica(authority, "c");
         await client.Engine.WriteAsync(new Note { Id = "n1", Title = "once" });
 
-        await Assert.ThrowsAsync<InvalidOperationException>(() => client.Engine.SyncAsync());
+        await Assert.ThrowsAsync<IOException>(() => client.Engine.SyncAsync());
         Assert.Equal(0, await DomainRowsAsync());
         Assert.Equal(0, await _database.ScalarAsync("SELECT count(*) FROM bsync.documents"));
         Assert.Equal(0, await _database.ScalarAsync("SELECT count(*) FROM bsync.receipts"));
@@ -107,6 +107,24 @@ public sealed class SqlServerWriteHandlerTests : IAsyncLifetime
         Assert.True(result.IsComplete);
         Assert.Equal(1, await DomainRowsAsync());
         Assert.Equal(1, await authority.GetHighestVersionAsync("default"));
+    }
+
+    [Fact(DisplayName = "A3: a handler that throws rejects its operation with server-error and keeps none of its writes; the rest of the batch commits")]
+    public async Task ThrowingHandlerRejectsOneOperation()
+    {
+        await using var authority = await AuthorityAsync(new DomainHandler { ThrowOnBug = true });
+
+        var outcomes = (await authority.PushAsync(SyncCallContext.Anonymous, new PushRequest<Note>(
+        [
+            new PushOperation<Note>("o1", "n1", null, Stamped("n1", "first")),
+            new PushOperation<Note>("o2", "n2", null, Stamped("n2", "bug")),
+            new PushOperation<Note>("o3", "n3", null, Stamped("n3", "third")),
+        ]))).Outcomes;
+
+        Assert.Equal([PushOutcomeKind.Accepted, PushOutcomeKind.Rejected, PushOutcomeKind.Accepted], outcomes.Select(o => o.Kind));
+        Assert.Equal(PushErrorCodes.ServerError, outcomes[1].ErrorCode);
+        Assert.Equal(2, await DomainRowsAsync()); // n2's domain write was rolled back with its savepoint
+        Assert.Null(await authority.GetAsync(SyncCallContext.Anonymous, "n2"));
     }
 
     [Fact(DisplayName = "ADR-014 I04 I11: a duplicate operation id replays the stored outcome without calling the handler again")]
@@ -234,7 +252,11 @@ public sealed class SqlServerWriteHandlerTests : IAsyncLifetime
 
         public int Calls => _calls;
 
+        /// <summary>An infrastructure-like failure (I/O): the whole push fails and is retried.</summary>
         public bool FailAfterWriting { get; set; }
+
+        /// <summary>A bug in the handler for titles "bug" (A3): that operation is rejected, the rest commits.</summary>
+        public bool ThrowOnBug { get; set; }
 
         public bool Busy { get; set; }
 
@@ -259,7 +281,12 @@ public sealed class SqlServerWriteHandlerTests : IAsyncLifetime
 
             if (FailAfterWriting)
             {
-                throw new InvalidOperationException("The process failed after the handler wrote.");
+                throw new IOException("The connection failed after the handler wrote.");
+            }
+
+            if (ThrowOnBug && note.Title == "bug")
+            {
+                throw new InvalidOperationException("A bug in the handler, after it wrote.");
             }
 
             if (Busy)
