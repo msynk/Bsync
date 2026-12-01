@@ -33,6 +33,8 @@ public sealed class HttpSyncTransport<TDocument> : ISyncTransport<TDocument>
     private readonly string _pushPath;
     private readonly string _hintsPath;
     private volatile bool _batchOffered;
+    private volatile bool _pushBatchOffered;
+    private volatile bool _streamOffered;
 
     /// <summary>Creates the transport.</summary>
     public HttpSyncTransport(HttpClient http, HttpSyncTransportOptions options, SyncJsonTypes<TDocument> json)
@@ -58,6 +60,31 @@ public sealed class HttpSyncTransport<TDocument> : ISyncTransport<TDocument>
     /// <inheritdoc />
     public async Task<PullResult<TDocument>> PullAsync(PullRequest request, CancellationToken cancellationToken = default)
     {
+        var result = await PullCoreAsync(request, cancellationToken).ConfigureAwait(false);
+        if (_options.PullBatch is { } shared)
+        {
+            _streamOffered = result.Features?.Contains(SyncFeatures.PullStream, StringComparer.Ordinal) == true;
+            shared.Remember(_options.Collection, request with { Since = result.Checkpoint }, _json.PullRequest);
+        }
+
+        return result;
+    }
+
+    private async Task<PullResult<TDocument>> PullCoreAsync(PullRequest request, CancellationToken cancellationToken)
+    {
+        // C2: the account's live stream may already have delivered the answer to exactly this request.
+        if (_options.PullBatch?.TakePage(_options.Collection, request, _json.PullRequest) is { } page)
+        {
+            try
+            {
+                return page.Deserialize(_json.PullResult) ?? throw new SyncProtocolException("The server streamed an empty pull result.");
+            }
+            catch (JsonException error)
+            {
+                throw new SyncProtocolException("The server streamed a malformed pull result.", error);
+            }
+        }
+
         if (_options.PullBatch is { } batch && _batchOffered)
         {
             try
@@ -69,7 +96,9 @@ public sealed class HttpSyncTransport<TDocument> : ISyncTransport<TDocument>
                     throw HttpProblems.ToException(status, code, detail, reason, retryAfter: null);
                 }
 
-                return body.Deserialize(_json.PullResult) ?? throw new SyncProtocolException("The server returned an empty pull result.");
+                var batched = body.Deserialize(_json.PullResult) ?? throw new SyncProtocolException("The server returned an empty pull result.");
+                _pushBatchOffered = batched.Features?.Contains(SyncFeatures.PushBatch, StringComparer.Ordinal) == true;
+                return batched;
             }
             catch (NotSupportedException)
             {
@@ -83,24 +112,91 @@ public sealed class HttpSyncTransport<TDocument> : ISyncTransport<TDocument>
 
         var result = await SendAsync(_pullPath, request, _json.PullRequest, _json.PullResult, cancellationToken).ConfigureAwait(false);
         _batchOffered = result.Features?.Contains(SyncFeatures.PullBatch, StringComparer.Ordinal) == true;
+        _pushBatchOffered = result.Features?.Contains(SyncFeatures.PushBatch, StringComparer.Ordinal) == true;
         return result;
     }
 
     /// <inheritdoc />
-    public Task<PushResult<TDocument>> PushAsync(PushRequest<TDocument> request, CancellationToken cancellationToken = default) =>
-        SendAsync(_pushPath, request, _json.PushRequest, _json.PushResult, cancellationToken);
+    /// <remarks>With <see cref="HttpSyncTransportOptions.PullBatch"/> and a server offering <c>push-batch</c>, pushes of the
+    /// account's collections that start together go in one request (C3).</remarks>
+    public async Task<PushResult<TDocument>> PushAsync(PushRequest<TDocument> request, CancellationToken cancellationToken = default)
+    {
+        if (_options.PullBatch is { } batch && _pushBatchOffered)
+        {
+            try
+            {
+                var (status, body) = await batch.PushAsync(_options.Collection, request, _json.PushRequest, cancellationToken).ConfigureAwait(false);
+                if (status != 200)
+                {
+                    var (code, detail, reason) = HttpProblems.ReadProblem(body);
+                    throw HttpProblems.ToException(status, code, detail, reason, retryAfter: null);
+                }
+
+                return body.Deserialize(_json.PushResult) ?? throw new SyncProtocolException("The server returned an empty push result.");
+            }
+            catch (NotSupportedException)
+            {
+                _pushBatchOffered = false; // the server stopped offering batches
+            }
+            catch (JsonException error)
+            {
+                throw new SyncProtocolException("The server returned a malformed push result.", error);
+            }
+        }
+
+        return await SendAsync(_pushPath, request, _json.PushRequest, _json.PushResult, cancellationToken).ConfigureAwait(false);
+    }
 
     /// <summary>
     /// Opens the server's hint stream (Server-Sent Events) and yields a <see cref="StreamEventKind.Resync"/> event
     /// when the server announces changes (once on connect, then after each commit in the caller's scope). Hints
     /// carry no data: the caller pulls. The sequence ends when the server closes the stream; network failures
     /// surface as <see cref="SyncTransportException"/>. Throws <see cref="NotSupportedException"/> if the server
-    /// has no hint endpoint.
+    /// has no hint endpoint. With <see cref="HttpSyncTransportOptions.PullBatch"/> and a server offering <c>pull-stream</c>,
+    /// it listens on the account's one live stream instead, which carries the pages the next pulls are answered from (C2).
     /// </summary>
     public async IAsyncEnumerable<StreamEvent<TDocument>> StreamAsync(
         Checkpoint since,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
+        if (_options.PullBatch is { } shared && _streamOffered && shared.StreamOffered)
+        {
+            var (changes, subscription) = shared.Listen(_options.Collection);
+            using (subscription)
+            {
+                var refused = false;
+                while (true)
+                {
+                    bool more;
+                    try
+                    {
+                        more = await changes.WaitToReadAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (NotSupportedException)
+                    {
+                        refused = true;
+                        break;
+                    }
+
+                    if (!more)
+                    {
+                        yield break;
+                    }
+
+                    while (changes.TryRead(out _))
+                    {
+                    }
+
+                    yield return StreamEvent<TDocument>.Resync();
+                }
+
+                if (!refused)
+                {
+                    yield break;
+                }
+            }
+        }
+
         using var message = new HttpRequestMessage(HttpMethod.Get, _hintsPath);
         message.Headers.Add("Bsync-Protocol", ProtocolVersion);
         message.Headers.Add("Bsync-Schema", _options.SchemaId);

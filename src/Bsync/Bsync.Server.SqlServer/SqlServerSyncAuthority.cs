@@ -7,6 +7,7 @@ using System.Text.Json;
 using Bsync.Clocks;
 using Bsync.Protocol;
 using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Logging;
 
 namespace Bsync.Server.SqlServer;
 
@@ -33,7 +34,7 @@ namespace Bsync.Server.SqlServer;
 /// </para>
 /// </remarks>
 /// <typeparam name="TDocument">The synchronized entity type.</typeparam>
-public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument>, ISyncDocumentReader<TDocument>, ISyncCommitNotifier, ISyncPublisher<TDocument>, ISyncRetentionTarget, IAsyncDisposable
+public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument>, ISyncDocumentReader<TDocument>, ISyncCommitNotifier, ISyncPublisher<TDocument>, ISyncRetentionTarget, ISyncRetentionState, ISyncAdministration, IAsyncDisposable
     where TDocument : class, ISyncEntity
 {
     private const string OperationSavepoint = "bs_op";
@@ -51,9 +52,14 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
     private Task? _poller;
     private string? _epoch;
 
+    private readonly Func<TDocument, IEnumerable<string>>? _readers;
+    private readonly Func<SyncCallContext, string?>? _principalKey;
+
     private SqlServerSyncAuthority(SqlServerSyncAuthorityOptions<TDocument> options)
     {
         _options = options;
+        _readers = options.Readers ?? (options.Rules is { } rules ? rules.BucketsOf : null);
+        _principalKey = options.PrincipalKey ?? (options.Rules is not null ? static caller => caller.Bucket : null);
         _schema = SqlServerSchema.Quote(options.Schema);
         _physical = options.PhysicalClock ?? SystemPhysicalClock.Instance;
         _collectionKey = Key(options.Collection);
@@ -75,6 +81,11 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
         if ((options.Readers is null) != (options.PrincipalKey is null))
         {
             throw new ArgumentException("Readers and PrincipalKey are set together.", nameof(options));
+        }
+
+        if (options.Rules is not null && options.Readers is not null)
+        {
+            throw new ArgumentException("Set either Rules or Readers and PrincipalKey.", nameof(options));
         }
         if (!SyncIds.IsValid(options.Collection))
         {
@@ -130,7 +141,31 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
     public void NotifyCommitted(AuthorityCommit commit)
     {
         ArgumentNullException.ThrowIfNull(commit);
-        _committed?.Invoke(commit);
+        Raise(commit);
+    }
+
+    /// <inheritdoc />
+    public string? HintPrincipal(SyncCallContext caller) => _principalKey?.Invoke(caller);
+
+    private void Raise(AuthorityCommit commit)
+    {
+        if (_committed is not { } subscribers)
+        {
+            return;
+        }
+
+        foreach (var subscriber in subscribers.GetInvocationList().Cast<Action<AuthorityCommit>>())
+        {
+            try
+            {
+                subscriber(commit);
+            }
+            catch (Exception error) when (error is not OutOfMemoryException)
+            {
+                // A subscriber's failure must not fail a committed write, starve the other subscribers or stop polling.
+                _options.Logger?.LogWarning(error, "A Bsync commit subscriber failed.");
+            }
+        }
     }
 
     /// <inheritdoc />
@@ -138,6 +173,15 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
     {
         ArgumentNullException.ThrowIfNull(context);
         Scope(context);
+
+        // C1: a rules pull reads one subscription's bucket; its checkpoint is bound to that bucket.
+        HashSet<string>? others = null;
+        if (_options.Rules is { } rules)
+        {
+            (var bucket, others) = rules.ResolvePull(context, request);
+            context = context with { Bucket = bucket };
+        }
+
         if (request.BatchSize < 1)
         {
             throw new SyncProtocolException("The pull limit must be at least 1.");
@@ -145,7 +189,7 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
 
         try
         {
-            return await RetryDeadlockAsync(() => PullCoreAsync(context, request, cancellationToken), cancellationToken).ConfigureAwait(false);
+            return await RetryDeadlockAsync(() => PullCoreAsync(context, request, others, cancellationToken), cancellationToken).ConfigureAwait(false);
         }
         catch (SqlException error) when (IsTransient(error))
         {
@@ -153,15 +197,15 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
         }
     }
 
-    private async Task<PullResult<TDocument>> PullCoreAsync(SyncCallContext context, PullRequest request, CancellationToken cancellationToken)
+    private async Task<PullResult<TDocument>> PullCoreAsync(SyncCallContext context, PullRequest request, HashSet<string>? others, CancellationToken cancellationToken)
     {
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         await RefreshEpochAsync(connection, null, cancellationToken).ConfigureAwait(false);
         var since = ParseCheckpoint(context, request.Since);
         var limit = Math.Min(request.BatchSize, _options.MaxPageSize);
-        if (_options.PrincipalKey is { } principalKey)
+        if (_principalKey is { } principalKey)
         {
-            return await PullMembershipAsync(connection, context, request, principalKey(context), since, limit, cancellationToken).ConfigureAwait(false);
+            return await PullMembershipAsync(connection, context, request, principalKey(context), since, limit, others, cancellationToken).ConfigureAwait(false);
         }
 
         // The documents are read first and the retention horizon second: a purge between the two is then seen as a
@@ -172,26 +216,38 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
             FROM {_schema}.[documents] d JOIN {_schema}.[feeds] f ON f.[feed_id] = d.[feed_id]
             WHERE f.[collection_key] = @collection AND f.[scope_key] = @scope AND d.[version] > @since
             ORDER BY d.[version];
-            SELECT [purged_through] FROM {_schema}.[feeds] WHERE [collection_key] = @collection AND [scope_key] = @scope;
+            SELECT [purged_through], [sequence] FROM {_schema}.[feeds] WHERE [collection_key] = @collection AND [scope_key] = @scope;
             """,
             connection,
             null);
         command.Parameters.Add("@take", SqlDbType.Int).Value = limit + 1;
         AddFeedKey(command, context.Scope);
         command.Parameters.Add("@since", SqlDbType.BigInt).Value = since;
+        long head = 0;
 
         var raw = new List<(string Id, long Version, string Json)>();
         long purgedThrough = 0;
+        var full = false;
         await using (var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
         {
+            var bytes = 0L;
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                raw.Add((reader.GetString(0), reader.GetInt64(1), reader.GetString(2)));
+                var json = reader.GetString(2);
+                bytes += Encoding.UTF8.GetByteCount(json);
+                if (raw.Count > 0 && raw.Count <= limit && bytes > _options.MaxPageBytes)
+                {
+                    full = true; // P2: the page is full by size; the rest follows in the next page
+                    break;
+                }
+
+                raw.Add((reader.GetString(0), reader.GetInt64(1), json));
             }
 
             if (await reader.NextResultAsync(cancellationToken).ConfigureAwait(false) && await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
                 purgedThrough = reader.GetInt64(0);
+                head = reader.GetInt64(1);
             }
         }
 
@@ -200,8 +256,8 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
             throw new SyncResetRequiredException("The checkpoint is older than the retention horizon.", ResetReasons.Expired);
         }
 
-        var hasMore = raw.Count > limit;
-        if (hasMore)
+        var hasMore = full || raw.Count > limit;
+        if (raw.Count > limit)
         {
             raw.RemoveAt(raw.Count - 1);
         }
@@ -230,6 +286,7 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
         }
 
         var position = raw.Count > 0 ? raw[^1].Version : Math.Max(since, 0);
+        AuthorityMetrics.RecordVersionsBehind("mssql", head, position);
         return new PullResult<TDocument>(page, FormatCheckpoint(context, position), hasMore) { Features = [SyncFeatures.Groups, SyncFeatures.Limits, SyncFeatures.ServerTime, SyncFeatures.Retention], Limits = new SyncLimits(_options.MaxOperationsPerPush, _options.MaxPageSize), ServerTime = _physical.NowMilliseconds(), RetentionHorizon = purgedThrough };
     }
 
@@ -258,9 +315,10 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
             throw new SyncTransportException(SyncErrorCodes.PayloadTooLarge, $"A push may carry at most {_options.MaxOperationsPerPush} operations.", isTransient: false);
         }
 
+        HashSet<string>? principals = null;
         var outcomes = await InTransactionAsync(
             transaction,
-            (connection, active) => PushCoreAsync(connection, active, context, request.Operations, request.AcceptsHidden, cancellationToken),
+            (connection, active) => PushCoreAsync(connection, active, transaction is not null, context, request.Operations, request.AcceptsHidden, touched => principals = touched, cancellationToken),
             cancellationToken).ConfigureAwait(false);
 
         var committed = request.Operations
@@ -270,7 +328,7 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
             .ToList();
         if (committed.Count > 0 && transaction is null)
         {
-            _committed?.Invoke(new AuthorityCommit(context.Scope, committed));
+            Raise(new AuthorityCommit(context.Scope, committed) { Principals = principals });
         }
 
         return new PushResult<TDocument>(outcomes);
@@ -358,22 +416,24 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(id);
         Scope(context);
-        var principal = _options.PrincipalKey?.Invoke(context);
-        if (_options.PrincipalKey is not null && !SyncIds.IsValid(principal)) return null;
-        var membership = _options.PrincipalKey is null ? "" : $"AND EXISTS (SELECT 1 FROM {_schema}.[document_access] a WHERE a.[feed_id]=d.[feed_id] AND a.[id_key]=d.[id_key] AND a.[principal_key]=@principal AND a.[granted]=1)";
+        var rules = _options.Rules;
+        var principal = rules is null ? _principalKey?.Invoke(context) : null;
+        if (rules is null && _principalKey is not null && !SyncIds.IsValid(principal)) return null;
+        var membership = rules is not null || _principalKey is null ? "" : $"AND EXISTS (SELECT 1 FROM {_schema}.[document_access] a WHERE a.[feed_id]=d.[feed_id] AND a.[id_key]=d.[id_key] AND a.[principal_key]=@principal AND a.[granted]=1)";
+        var buckets = rules is null ? "" : $", (SELECT STRING_AGG(CONVERT(nvarchar(max), CAST(a.[principal_key] AS varbinary(512)), 2), ',') FROM {_schema}.[document_access] a WHERE a.[feed_id]=d.[feed_id] AND a.[id_key]=d.[id_key] AND a.[granted]=1)";
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var command = Command(
             $"""
-            SELECT d.[version], d.[document] FROM {_schema}.[documents] d JOIN {_schema}.[feeds] f ON f.[feed_id] = d.[feed_id]
+            SELECT d.[version], d.[document]{buckets} FROM {_schema}.[documents] d JOIN {_schema}.[feeds] f ON f.[feed_id] = d.[feed_id]
             WHERE f.[collection_key] = @collection AND f.[scope_key] = @scope AND d.[id_key] = @id {membership}
             """,
             connection,
             null);
         AddFeedKey(command, context.Scope);
-        if (_options.PrincipalKey is not null) command.Parameters.Add("@principal", SqlDbType.VarBinary, 512).Value = Key(principal!);
+        if (rules is null && _principalKey is not null) command.Parameters.Add("@principal", SqlDbType.VarBinary, 512).Value = Key(principal!);
         command.Parameters.Add("@id", SqlDbType.VarBinary, 512).Value = Key(id);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false) || (rules is not null && !rules.Admits(context, Buckets(reader, 2))))
         {
             return null;
         }
@@ -388,13 +448,17 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
         ArgumentNullException.ThrowIfNull(context);
         ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
         Scope(context);
-        var principal = _options.PrincipalKey?.Invoke(context);
-        if (_options.PrincipalKey is not null && !SyncIds.IsValid(principal)) return [];
-        var membership = _options.PrincipalKey is null ? "" : $"AND EXISTS (SELECT 1 FROM {_schema}.[document_access] a WHERE a.[feed_id]=d.[feed_id] AND a.[id_key]=d.[id_key] AND a.[principal_key]=@principal AND a.[granted]=1)";
+        var rules = _options.Rules;
+        var principal = rules is null ? _principalKey?.Invoke(context) : null;
+        if (rules is null && _principalKey is not null && !SyncIds.IsValid(principal)) return [];
+
+        // C1: with rules the page is filtered by the caller's buckets after reading, so it may be short.
+        var membership = rules is not null || _principalKey is null ? "" : $"AND EXISTS (SELECT 1 FROM {_schema}.[document_access] a WHERE a.[feed_id]=d.[feed_id] AND a.[id_key]=d.[id_key] AND a.[principal_key]=@principal AND a.[granted]=1)";
+        var buckets = rules is null ? "" : $", (SELECT STRING_AGG(CONVERT(nvarchar(max), CAST(a.[principal_key] AS varbinary(512)), 2), ',') FROM {_schema}.[document_access] a WHERE a.[feed_id]=d.[feed_id] AND a.[id_key]=d.[id_key] AND a.[granted]=1)";
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var command = Command(
             $"""
-            SELECT TOP (@take) d.[version], d.[document] FROM {_schema}.[documents] d JOIN {_schema}.[feeds] f ON f.[feed_id] = d.[feed_id]
+            SELECT TOP (@take) d.[version], d.[document]{buckets} FROM {_schema}.[documents] d JOIN {_schema}.[feeds] f ON f.[feed_id] = d.[feed_id]
             WHERE f.[collection_key] = @collection AND f.[scope_key] = @scope AND d.[deleted] = 0 AND (@after IS NULL OR d.[id_key] > @after) {membership}
             ORDER BY d.[id_key]
             """,
@@ -402,12 +466,17 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
             null);
         command.Parameters.Add("@take", SqlDbType.Int).Value = Math.Min(limit, _options.MaxPageSize);
         AddFeedKey(command, context.Scope);
-        if (_options.PrincipalKey is not null) command.Parameters.Add("@principal", SqlDbType.VarBinary, 512).Value = Key(principal!);
+        if (rules is null && _principalKey is not null) command.Parameters.Add("@principal", SqlDbType.VarBinary, 512).Value = Key(principal!);
         command.Parameters.Add("@after", SqlDbType.VarBinary, 512).Value = afterId is null ? DBNull.Value : Key(afterId);
         var page = new List<StoredDocument<TDocument>>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
+            if (rules is not null && !rules.Admits(context, Buckets(reader, 2)))
+            {
+                continue;
+            }
+
             var document = Deserialize(reader.GetString(1));
             if (_options.CanRead?.Invoke(context, document) ?? true)
             {
@@ -442,8 +511,10 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
                         DECLARE @through bigint = CASE WHEN @requested < @sequence THEN @requested ELSE @sequence END;
                         DELETE FROM {_schema}.[documents] WHERE [feed_id] = @feed AND [deleted] = 1 AND [version] <= @through;
                         DECLARE @removed int = @@ROWCOUNT;
+                        -- Rows of purged documents, and revocations no checkpoint at or above the new horizon can still need (P5).
                         DELETE a FROM {_schema}.[document_access] a
-                        WHERE a.[feed_id] = @feed AND NOT EXISTS (SELECT 1 FROM {_schema}.[documents] d WHERE d.[feed_id] = a.[feed_id] AND d.[id_key] = a.[id_key]);
+                        WHERE a.[feed_id] = @feed AND ((a.[granted] = 0 AND a.[version] <= @through)
+                            OR NOT EXISTS (SELECT 1 FROM {_schema}.[documents] d WHERE d.[feed_id] = a.[feed_id] AND d.[id_key] = a.[id_key]));
                         UPDATE {_schema}.[feeds] SET [purged_through] = CASE WHEN [purged_through] > @through THEN [purged_through] ELSE @through END
                         WHERE [feed_id] = @feed;
                         SELECT @removed;
@@ -475,6 +546,125 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
         AddFeedKey(command, scope);
         command.Parameters.Add("@through", SqlDbType.BigInt).Value = throughVersion;
         return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async Task<int> PurgeReceiptsOlderThanAsync(DateTimeOffset cutoff, CancellationToken cancellationToken = default)
+    {
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = Command(
+            $"DELETE r FROM {_schema}.[receipts] r JOIN {_schema}.[feeds] f ON f.[feed_id] = r.[feed_id] WHERE f.[collection_key] = @collection AND r.[created_at] < @cutoff",
+            connection,
+            null);
+        command.Parameters.Add("@collection", SqlDbType.VarBinary, 512).Value = _collectionKey;
+        command.Parameters.Add("@cutoff", SqlDbType.DateTime2).Value = cutoff.UtcDateTime;
+        return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async Task RecordHeadsAsync(DateTimeOffset at, CancellationToken cancellationToken = default)
+    {
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = Command(
+            $"""
+            INSERT INTO {_schema}.[head_samples] ([feed_id], [recorded_at], [version])
+            SELECT f.[feed_id], @at, f.[sequence] FROM {_schema}.[feeds] f
+            WHERE f.[collection_key] = @collection
+              AND NOT EXISTS (SELECT 1 FROM {_schema}.[head_samples] h WHERE h.[feed_id] = f.[feed_id] AND h.[recorded_at] = @at)
+            """,
+            connection,
+            null);
+        command.Parameters.Add("@collection", SqlDbType.VarBinary, 512).Value = _collectionKey;
+        command.Parameters.Add("@at", SqlDbType.DateTime2).Value = at.UtcDateTime;
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyDictionary<string, long>> GetHeadsAtAsync(DateTimeOffset cutoff, CancellationToken cancellationToken = default)
+    {
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = Command(
+            $"""
+            SELECT f.[scope], s.[version] FROM {_schema}.[feeds] f
+            CROSS APPLY (SELECT TOP (1) h.[version] FROM {_schema}.[head_samples] h WHERE h.[feed_id] = f.[feed_id] AND h.[recorded_at] <= @cutoff ORDER BY h.[recorded_at] DESC) s
+            WHERE f.[collection_key] = @collection
+            """,
+            connection,
+            null);
+        command.Parameters.Add("@collection", SqlDbType.VarBinary, 512).Value = _collectionKey;
+        command.Parameters.Add("@cutoff", SqlDbType.DateTime2).Value = cutoff.UtcDateTime;
+        var heads = new Dictionary<string, long>(StringComparer.Ordinal);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            heads[reader.GetString(0)] = reader.GetInt64(1);
+        }
+
+        return heads;
+    }
+
+    /// <inheritdoc />
+    public async Task PruneHeadSamplesAsync(DateTimeOffset before, CancellationToken cancellationToken = default)
+    {
+        // Keep the newest sample at or before the cutoff of each feed: it is still the answer for that cutoff.
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = Command(
+            $"""
+            DELETE h FROM {_schema}.[head_samples] h JOIN {_schema}.[feeds] f ON f.[feed_id] = h.[feed_id]
+            WHERE f.[collection_key] = @collection AND h.[recorded_at] < @before
+              AND h.[recorded_at] < (SELECT MAX(k.[recorded_at]) FROM {_schema}.[head_samples] k WHERE k.[feed_id] = h.[feed_id] AND k.[recorded_at] <= @before)
+            """,
+            connection,
+            null);
+        command.Parameters.Add("@collection", SqlDbType.VarBinary, 512).Value = _collectionKey;
+        command.Parameters.Add("@before", SqlDbType.DateTime2).Value = before.UtcDateTime;
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async Task<IAsyncDisposable?> TryAcquireRetentionLeaseAsync(CancellationToken cancellationToken = default)
+    {
+        // A session-owned application lock on a dedicated connection: one runner per collection and schema (P4).
+        var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await using var command = Command(
+                "DECLARE @result int; EXEC @result = sp_getapplock @Resource = @resource, @LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = 0; SELECT @result;",
+                connection,
+                null);
+            command.Parameters.Add("@resource", SqlDbType.NVarChar, 255).Value = RetentionResource;
+            if ((int)(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))! >= 0)
+            {
+                return new RetentionLease(connection, RetentionResource);
+            }
+        }
+        catch
+        {
+            await connection.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+
+        await connection.DisposeAsync().ConfigureAwait(false);
+        return null;
+    }
+
+    private string RetentionResource => $"bsync-retention-{_options.Schema}-{Convert.ToHexString(SHA256.HashData(_collectionKey))[..32]}";
+
+    private sealed class RetentionLease(SqlConnection connection, string resource) : IAsyncDisposable
+    {
+        public async ValueTask DisposeAsync()
+        {
+            try
+            {
+                await using var command = new SqlCommand("EXEC sp_releaseapplock @Resource = @resource, @LockOwner = 'Session'", connection);
+                command.Parameters.Add("@resource", SqlDbType.NVarChar, 255).Value = resource;
+                await command.ExecuteNonQueryAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                await connection.DisposeAsync().ConfigureAwait(false);
+            }
+        }
     }
 
     /// <summary>
@@ -524,6 +714,32 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
         return heads;
     }
 
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<SyncFeedState>> GetFeedStatesAsync(CancellationToken cancellationToken = default)
+    {
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = Command(
+            $"""
+            SELECT f.[scope], f.[sequence], f.[purged_through],
+                   COUNT_BIG(CASE WHEN r.[kind] = 0 THEN 1 END), COUNT_BIG(CASE WHEN r.[kind] = 1 THEN 1 END), COUNT_BIG(CASE WHEN r.[kind] = 2 THEN 1 END)
+            FROM {_schema}.[feeds] f LEFT JOIN {_schema}.[receipts] r ON r.[feed_id] = f.[feed_id]
+            WHERE f.[collection_key] = @collection
+            GROUP BY f.[scope], f.[sequence], f.[purged_through]
+            ORDER BY f.[scope]
+            """,
+            connection,
+            null);
+        command.Parameters.Add("@collection", SqlDbType.VarBinary, 512).Value = _collectionKey;
+        var states = new List<SyncFeedState>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            states.Add(new SyncFeedState(reader.GetString(0), reader.GetInt64(1), reader.GetInt64(2), reader.GetInt64(3), reader.GetInt64(4), reader.GetInt64(5)));
+        }
+
+        return states;
+    }
+
     /// <summary>The highest version issued in <paramref name="scope"/> (diagnostics, restore planning).</summary>
     public async Task<long> GetHighestVersionAsync(string scope, CancellationToken cancellationToken = default)
     {
@@ -556,45 +772,52 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
         }
     }
 
+    // P3: reads only the feeds whose rowversion changed since the last tick, below MIN_ACTIVE_ROWVERSION() so a change
+    // that commits late is still seen on a later tick; the cost follows the feeds that changed, not every feed.
     private async Task PollAsync(CancellationToken stopping)
     {
-        Dictionary<string, long>? known = null;
+        byte[]? last = null;
         while (!stopping.IsCancellationRequested)
         {
             try
             {
-                var heads = new Dictionary<string, long>(StringComparer.Ordinal);
-                await using (var connection = await OpenAsync(stopping).ConfigureAwait(false))
+                await using var connection = await OpenAsync(stopping).ConfigureAwait(false);
+                await using var command = Command(
+                    $"""
+                    DECLARE @active binary(8) = MIN_ACTIVE_ROWVERSION();
+                    SELECT [scope] FROM {_schema}.[feeds] WHERE @last IS NOT NULL AND [collection_key] = @collection AND [changed] >= @last AND [changed] < @active;
+                    SELECT @active;
+                    """,
+                    connection,
+                    null);
+                command.Parameters.Add("@collection", SqlDbType.VarBinary, 512).Value = _collectionKey;
+                command.Parameters.Add("@last", SqlDbType.Binary, 8).Value = (object?)last ?? DBNull.Value;
+                var changed = new List<string>();
+                await using (var reader = await command.ExecuteReaderAsync(stopping).ConfigureAwait(false))
                 {
-                    await using var command = Command($"SELECT [scope], [sequence] FROM {_schema}.[feeds] WHERE [collection_key] = @collection", connection, null);
-                    command.Parameters.Add("@collection", SqlDbType.VarBinary, 512).Value = _collectionKey;
-                    await using var reader = await command.ExecuteReaderAsync(stopping).ConfigureAwait(false);
                     while (await reader.ReadAsync(stopping).ConfigureAwait(false))
                     {
-                        heads[reader.GetString(0)] = reader.GetInt64(1);
+                        changed.Add(reader.GetString(0));
                     }
+
+                    await reader.NextResultAsync(stopping).ConfigureAwait(false);
+                    await reader.ReadAsync(stopping).ConfigureAwait(false);
+                    last = (byte[])reader[0];
                 }
 
-                if (known is not null)
+                foreach (var scope in changed)
                 {
-                    foreach (var (scope, sequence) in heads)
-                    {
-                        if (!known.TryGetValue(scope, out var previous) || previous != sequence)
-                        {
-                            _committed?.Invoke(new AuthorityCommit(scope, []));
-                        }
-                    }
+                    Raise(new AuthorityCommit(scope, []));
                 }
-
-                known = heads;
             }
             catch (OperationCanceledException) when (stopping.IsCancellationRequested)
             {
                 return;
             }
-            catch (Exception error) when (error is SqlException or InvalidOperationException or IOException or TimeoutException)
+            catch (Exception error) when (error is not OutOfMemoryException)
             {
                 // Hints are best effort (protocol §8): try again on the next tick; clients reconcile on their own schedule.
+                _options.Logger?.LogWarning(error, "Bsync could not poll the feeds of collection {Collection} for commits.", _options.Collection);
             }
 
             try
@@ -611,30 +834,39 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
     private async Task<List<PushOutcome<TDocument>>> PushCoreAsync(
         SqlConnection connection,
         SqlTransaction transaction,
+        bool callerOwned,
         SyncCallContext context,
         IReadOnlyList<PushOperation<TDocument>> operations,
         bool acceptsHidden,
+        Action<HashSet<string>?> touched,
         CancellationToken cancellationToken)
     {
-        var (feed, sequence, purgedThrough) = await LockFeedAsync(connection, transaction, context.Scope, cancellationToken).ConfigureAwait(false);
-        var startSequence = sequence;
         var outcomes = new PushOutcome<TDocument>[operations.Count];
+
+        // 1. Protocol checks that need no state (protocol §4 step 1), in decision order: independent operations, then
+        //    dependency groups. Each document is serialized once.
         var inRequest = new HashSet<string>(StringComparer.Ordinal);
         var groups = new Dictionary<string, List<int>>(StringComparer.Ordinal);
-        var write = new WriteScope(connection, transaction, context, feed, purgedThrough, () => ++sequence);
+        var independent = new List<int>();
         for (var i = 0; i < operations.Count; i++)
         {
             if (operations[i]?.Group is { } group)
             {
                 (groups.TryGetValue(group, out var members) ? members : groups[group] = []).Add(i);
-                continue;
             }
-
-            outcomes[i] = Visible(context, acceptsHidden, await ApplyAsync(write, operations[i], inRequest, cancellationToken).ConfigureAwait(false));
+            else
+            {
+                independent.Add(i);
+            }
         }
 
-        // Dependency groups (protocol §4.1): all members commit, or none. A savepoint undoes the members' writes, receipts
-        // and handler work when one member is not accepted; the failed members' decisions are then recorded again.
+        var slots = new Slot?[operations.Count];
+        foreach (var i in independent)
+        {
+            slots[i] = Prepare(operations[i], inRequest, out outcomes[i]!);
+        }
+
+        var validGroups = new List<List<int>>();
         foreach (var (group, members) in groups)
         {
             if (!SyncIds.IsValid(group) || members.Any(i => operations[i].GroupSize != members.Count))
@@ -648,12 +880,43 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
                 continue;
             }
 
-            transaction.Save(GroupSavepoint);
-            var before = sequence;
+            foreach (var i in members)
+            {
+                slots[i] = Prepare(operations[i], inRequest, out outcomes[i]!);
+            }
+
+            validGroups.Add(members);
+        }
+
+        // 2. One round trip: lock the feed and load every receipt, document and access row the request needs (P1).
+        var state = await LoadAsync(connection, transaction, callerOwned, context.Scope, [.. slots.Where(s => s is not null).Select(s => s!)], cancellationToken).ConfigureAwait(false);
+        var batch = new WriteBatch(state.Sequence);
+        var write = new WriteScope(connection, transaction, context, state.Feed, state.PurgedThrough, batch.NextVersion);
+
+        // 3. Decide in memory (the write handler, if any, runs here in the transaction).
+        foreach (var i in independent)
+        {
+            if (slots[i] is { } slot)
+            {
+                outcomes[i] = Visible(context, acceptsHidden, await ApplyAsync(write, slot, state, batch, cancellationToken).ConfigureAwait(false));
+            }
+        }
+
+        // Dependency groups (protocol §4.1): all members commit, or none. The members' pending rows are dropped (and a
+        // savepoint undoes a write handler's work) when one member is not accepted; the failed members' decisions are
+        // then recorded again.
+        foreach (var members in validGroups)
+        {
+            var mark = batch.Mark();
+            if (_options.WriteHandler is not null)
+            {
+                transaction.Save(GroupSavepoint);
+            }
+
             var decided = new List<PushOutcome<TDocument>>(members.Count);
             foreach (var i in members)
             {
-                decided.Add(await ApplyAsync(write, operations[i], inRequest, cancellationToken).ConfigureAwait(false));
+                decided.Add(slots[i] is { } slot ? await ApplyAsync(write, slot, state, batch, cancellationToken).ConfigureAwait(false) : outcomes[i]);
             }
 
             if (decided.All(o => o.Kind == PushOutcomeKind.Accepted))
@@ -666,31 +929,532 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
                 continue;
             }
 
-            transaction.Rollback(GroupSavepoint);
-            sequence = before;
+            batch.Reset(mark);
+            if (_options.WriteHandler is not null)
+            {
+                transaction.Rollback(GroupSavepoint);
+            }
+
             for (var m = 0; m < members.Count; m++)
             {
-                var operation = operations[members[m]];
                 var outcome = decided[m];
                 if (outcome.Kind == PushOutcomeKind.Accepted && !outcome.IsDuplicate)
                 {
-                    outcome = PushOutcome<TDocument>.RetryLater(operation.OperationId, PushErrorCodes.GroupAborted, "Another change of the same group was not accepted.");
+                    outcome = PushOutcome<TDocument>.RetryLater(outcome.OperationId, PushErrorCodes.GroupAborted, "Another change of the same group was not accepted.");
                 }
-                else if (!outcome.IsDuplicate && outcome.Kind != PushOutcomeKind.RetryLater && outcome.ErrorCode is not (PushErrorCodes.Invalid or PushErrorCodes.OperationIdReused))
+                else if (slots[members[m]] is { } slot && !outcome.IsDuplicate && outcome.Kind != PushOutcomeKind.RetryLater
+                    && outcome.ErrorCode is not (PushErrorCodes.Invalid or PushErrorCodes.OperationIdReused))
                 {
-                    await StoreReceiptAsync(write, operation, Serialize(operation.Document), outcome, cancellationToken).ConfigureAwait(false);
+                    batch.Receipts.Add(Receipt(slot, outcome));
                 }
 
                 outcomes[members[m]] = Visible(context, acceptsHidden, outcome);
             }
         }
 
-        if (sequence != startSequence)
+        // 4. One round trip: write every document, access row and receipt, and advance the feed.
+        await WriteAsync(connection, transaction, callerOwned, state.Feed, batch, cancellationToken).ConfigureAwait(false);
+        touched(_readers is null ? null : batch.Access.Select(a => a.Principal).ToHashSet(StringComparer.Ordinal));
+        return [.. outcomes];
+    }
+
+    /// <summary>Checks an operation's shape; returns its slot, or <see langword="null"/> with the rejection.</summary>
+    private Slot? Prepare(PushOperation<TDocument>? operation, HashSet<string> inRequest, out PushOutcome<TDocument>? rejection)
+    {
+        rejection = null;
+        if (operation is null || !SyncIds.IsValid(operation.OperationId))
         {
-            await AdvanceAsync(connection, transaction, feed, sequence, cancellationToken).ConfigureAwait(false);
+            rejection = PushOutcome<TDocument>.Rejected(operation?.OperationId ?? string.Empty, PushErrorCodes.Invalid, "Missing or invalid operation id.");
+            return null;
         }
 
-        return [.. outcomes];
+        var opId = operation.OperationId;
+        if (!SyncIds.IsValid(operation.DocumentId)
+            || operation.Document is null
+            || !string.Equals(operation.Document.Id, operation.DocumentId, StringComparison.Ordinal)
+            || operation.BaseVersion is < 1)
+        {
+            rejection = PushOutcome<TDocument>.Rejected(opId, PushErrorCodes.Invalid, "Malformed operation.");
+            return null;
+        }
+
+        if (!inRequest.Add(operation.DocumentId))
+        {
+            rejection = PushOutcome<TDocument>.Rejected(opId, PushErrorCodes.Invalid, "A push may contain one operation per document.");
+            return null;
+        }
+
+        var json = Serialize(operation.Document);
+        if (Encoding.UTF8.GetByteCount(json) > _options.MaxDocumentBytes)
+        {
+            // P2: decided by the payload alone, so a resend is answered the same way without a receipt.
+            rejection = PushOutcome<TDocument>.Rejected(opId, PushErrorCodes.PayloadTooLarge, $"The document is larger than {_options.MaxDocumentBytes} bytes.");
+            return null;
+        }
+
+        return new Slot(operation, json, Fingerprint(operation, json));
+    }
+
+    private async Task<FeedState> LoadAsync(SqlConnection connection, SqlTransaction transaction, bool callerOwned, string scope, List<Slot> slots, CancellationToken cancellationToken)
+    {
+        var sql = new StringBuilder();
+        if (!callerOwned && _options.LockTimeout > TimeSpan.Zero)
+        {
+            // Reset in WriteAsync; a failed request discards the connection's session state with the pool's reset.
+            sql.Append(CultureInfo.InvariantCulture, $"SET LOCK_TIMEOUT {(long)_options.LockTimeout.TotalMilliseconds};\n");
+        }
+
+        sql.Append(LockFeedSql);
+        sql.Append(
+            $"""
+
+            SELECT r.[operation_key], r.[fingerprint], r.[kind], r.[version], r.[error_code], r.[message], r.[document], r.[arguments]
+            FROM {_schema}.[receipts] r JOIN @operations o ON o.[k] = r.[operation_key] WHERE r.[feed_id] = @feed;
+            SELECT d.[id], d.[version], d.[document]
+            FROM {_schema}.[documents] d JOIN @ids i ON i.[k] = d.[id_key] WHERE d.[feed_id] = @feed;
+            """);
+        if (_readers is not null)
+        {
+            sql.Append(
+                $"""
+
+                SELECT a.[id], a.[principal_key]
+                FROM {_schema}.[document_access] a JOIN @ids i ON i.[k] = a.[id_key] WHERE a.[feed_id] = @feed AND a.[granted] = 1;
+                """);
+        }
+
+        await using var command = Command(sql.ToString(), connection, transaction);
+        AddFeedKey(command, scope);
+        command.Parameters.Add("@collectionName", SqlDbType.NVarChar, 256).Value = _options.Collection;
+        command.Parameters.Add("@scopeName", SqlDbType.NVarChar, 256).Value = scope;
+        AddKeys(command, "@operations", slots.Select(s => s.Operation.OperationId));
+        AddKeys(command, "@ids", slots.Select(s => s.Operation.DocumentId));
+
+        var state = new FeedState();
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+        (state.Feed, state.Sequence, state.PurgedThrough) = (reader.GetInt32(0), reader.GetInt64(1), reader.GetInt64(2));
+
+        await reader.NextResultAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            state.Receipts[Encoding.BigEndianUnicode.GetString((byte[])reader[0])] = new StoredReceipt(
+                reader.GetString(1),
+                (PushOutcomeKind)reader.GetInt16(2),
+                reader.IsDBNull(3) ? null : reader.GetInt64(3),
+                reader.IsDBNull(4) ? null : reader.GetString(4),
+                reader.IsDBNull(5) ? null : reader.GetString(5),
+                reader.IsDBNull(6) ? null : reader.GetString(6),
+                reader.IsDBNull(7) ? null : reader.GetString(7));
+        }
+
+        await reader.NextResultAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            state.Documents[reader.GetString(0)] = (reader.GetInt64(1), reader.GetString(2));
+        }
+
+        if (_readers is not null)
+        {
+            await reader.NextResultAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                var id = reader.GetString(0);
+                (state.Granted.TryGetValue(id, out var set) ? set : state.Granted[id] = new HashSet<string>(StringComparer.Ordinal))
+                    .Add(Encoding.BigEndianUnicode.GetString((byte[])reader[1]));
+            }
+        }
+
+        AuthorityMetrics.RecordLockWait("mssql", started);
+        return state;
+    }
+
+    private async Task<PushOutcome<TDocument>> ApplyAsync(WriteScope write, Slot slot, FeedState state, WriteBatch batch, CancellationToken cancellationToken)
+    {
+        var operation = slot.Operation;
+        if (state.Receipts.TryGetValue(operation.OperationId, out var receipt))
+        {
+            // A replay returns the stored outcome; nothing is decided again and the write handler is not called (I04, I11).
+            if (receipt.Fingerprint != slot.Fingerprint)
+            {
+                return PushOutcome<TDocument>.Rejected(operation.OperationId, PushErrorCodes.OperationIdReused, "The operation id was already used for a different request.");
+            }
+
+            return new PushOutcome<TDocument>(operation.OperationId, receipt.Kind)
+            {
+                Version = receipt.Version,
+                ErrorCode = receipt.ErrorCode,
+                Message = receipt.Message,
+                Arguments = receipt.Arguments is { } arguments ? JsonSerializer.Deserialize(arguments, SqlServerJson.Default.DictionaryStringString) : null,
+
+                // P5: an accepted receipt keeps no copy of a document stored exactly as submitted; the same request
+                // (same fingerprint) carries it again.
+                Document = receipt.Document is { } stored ? Deserialize(stored)
+                    : receipt.Kind == PushOutcomeKind.Accepted ? Deserialize(slot.Json)
+                    : null,
+                IsDuplicate = true,
+            };
+        }
+
+        var outcome = await DecideAsync(write, slot, state, batch, cancellationToken).ConfigureAwait(false);
+        if (outcome.Kind != PushOutcomeKind.RetryLater)
+        {
+            batch.Receipts.Add(Receipt(slot, outcome));
+        }
+
+        return outcome;
+    }
+
+    private async Task<PushOutcome<TDocument>> DecideAsync(WriteScope write, Slot slot, FeedState state, WriteBatch batch, CancellationToken cancellationToken)
+    {
+        var operation = slot.Operation;
+        var opId = operation.OperationId;
+        if (operation.Document.UpdatedAt.WallTime > _physical.NowMilliseconds() + (long)_options.MaxClockSkew.TotalMilliseconds)
+        {
+            return PushOutcome<TDocument>.Rejected(opId, PushErrorCodes.ClockSkew, "The document's timestamp is too far in the future.");
+        }
+
+        var exists = state.Documents.TryGetValue(operation.DocumentId, out var stored);
+        if (!exists && operation.BaseVersion is { } baseVersion && baseVersion <= state.PurgedThrough)
+        {
+            return PushOutcome<TDocument>.Rejected(opId, PushErrorCodes.BaseExpired, "The document no longer exists on the server.");
+        }
+
+        // ADR-015, A5: only a current reader may change an existing document. This comes before every check that looks at
+        // the stored document or runs application code, so a caller learns nothing about it beyond "forbidden".
+        var granted = exists && _readers is not null
+            ? state.Granted.TryGetValue(operation.DocumentId, out var set) ? set : []
+            : null;
+        if (granted is not null && (_options.Rules is { } rules
+                ? !rules.Admits(write.Context, granted)
+                : _principalKey!(write.Context) is not { } key || !granted.Contains(key)))
+        {
+            return PushOutcome<TDocument>.Rejected(opId, PushErrorCodes.Forbidden);
+        }
+
+        StoredDocument<TDocument>? current = null;
+        if (exists)
+        {
+            try
+            {
+                current = new StoredDocument<TDocument>(Deserialize(stored.Json), stored.Version);
+            }
+            catch (Exception failure) when (failure is JsonException or InvalidOperationException or NotSupportedException)
+            {
+                return OperationFailures.Reject<TDocument>(opId, PushErrorCodes.InvalidDocument, failure); // A3
+            }
+        }
+
+        // A3: application hooks that throw reject this operation only.
+        bool permitted;
+        try
+        {
+            permitted = _options.CanWrite is not { } canWrite || canWrite(write.Context, operation, current?.Document);
+        }
+        catch (Exception failure) when (OperationFailures.IsDeterministic(failure))
+        {
+            return OperationFailures.Reject<TDocument>(opId, PushErrorCodes.ServerError, failure);
+        }
+
+        if (!permitted)
+        {
+            return PushOutcome<TDocument>.Rejected(opId, PushErrorCodes.Forbidden);
+        }
+
+        if (_options.Rules?.CheckWrite(write.Context, operation) is { } outside)
+        {
+            return outside;
+        }
+
+        if (ReaderChanges.Check(write.Context, operation, current?.Document, granted, _readers, _options.CanChangeReaders) is { } refused)
+        {
+            return refused;
+        }
+
+        string? invalid;
+        try
+        {
+            invalid = _options.Validator?.Invoke(write.Context, operation, current?.Document);
+        }
+        catch (Exception failure) when (OperationFailures.IsDeterministic(failure))
+        {
+            return OperationFailures.Reject<TDocument>(opId, PushErrorCodes.ServerError, failure);
+        }
+
+        if (invalid is { } error)
+        {
+            return PushOutcome<TDocument>.Rejected(opId, error);
+        }
+
+        if (current is not null && operation.BaseVersion != current.Version)
+        {
+            slot.OutcomeJson = stored.Json;
+            return PushOutcome<TDocument>.Conflict(opId, current.Version, current.Document);
+        }
+
+        var canonical = slot.Json;
+        if (_options.WriteHandler is { } handler)
+        {
+            write.Transaction.Save(OperationSavepoint);
+            var offered = operation with { Document = Deserialize(slot.Json) };
+            var copy = current is null ? null : new StoredDocument<TDocument>(Deserialize(stored.Json), current.Version);
+            SyncWriteDecision<TDocument>? decision;
+            try
+            {
+                decision = await handler.HandleAsync(new SyncWriteContext<TDocument>(write.Context, offered, copy, write.Connection, write.Transaction), cancellationToken).ConfigureAwait(false)
+                    ?? throw new InvalidOperationException("The write handler returned no decision.");
+            }
+            catch (Exception failure) when (OperationFailures.IsDeterministic(failure))
+            {
+                // A3: undo whatever the handler wrote, and reject this operation only.
+                write.Transaction.Rollback(OperationSavepoint);
+                return OperationFailures.Reject<TDocument>(opId, PushErrorCodes.ServerError, failure);
+            }
+
+            switch (decision.Kind)
+            {
+                case SyncWriteDecisionKind.Accept:
+                    if (!string.Equals(decision.Document!.Id, operation.DocumentId, StringComparison.Ordinal))
+                    {
+                        write.Transaction.Rollback(OperationSavepoint);
+                        return OperationFailures.Reject<TDocument>(opId, PushErrorCodes.ServerError, new InvalidOperationException("The write handler accepted a document with a different id."));
+                    }
+
+                    canonical = Serialize(decision.Document);
+                    break;
+
+                case SyncWriteDecisionKind.Conflict:
+                    write.Transaction.Rollback(OperationSavepoint);
+                    if (current is null)
+                    {
+                        return OperationFailures.Reject<TDocument>(opId, PushErrorCodes.ServerError, new InvalidOperationException("The write handler answered a conflict for a document that does not exist."));
+                    }
+
+                    slot.OutcomeJson = stored.Json;
+                    return PushOutcome<TDocument>.Conflict(opId, current.Version, current.Document);
+
+                case SyncWriteDecisionKind.Reject:
+                    write.Transaction.Rollback(OperationSavepoint);
+                    return PushOutcome<TDocument>.Rejected(opId, decision.ErrorCode!, decision.Message) with { Arguments = decision.Arguments };
+
+                default:
+                    write.Transaction.Rollback(OperationSavepoint);
+                    return PushOutcome<TDocument>.RetryLater(opId, decision.ErrorCode!, decision.Message);
+            }
+        }
+
+        var accepted = Deserialize(canonical);
+        IEnumerable<string>? readers = null;
+        if (_readers is { } compute && !accepted.Deleted)
+        {
+            try
+            {
+                readers = compute(accepted);
+            }
+            catch (Exception failure) when (OperationFailures.IsDeterministic(failure))
+            {
+                return OperationFailures.Reject<TDocument>(opId, PushErrorCodes.ServerError, failure); // A3
+            }
+        }
+
+        var version = batch.NextVersion();
+        batch.Documents.Add(new DocumentRow(operation.DocumentId, version, accepted.Deleted, canonical));
+        if (_readers is not null)
+        {
+            AddAccess(batch, operation.DocumentId, state.Granted.TryGetValue(operation.DocumentId, out var previous) ? previous : [], readers, version);
+        }
+
+        if (canonical != slot.Json)
+        {
+            slot.OutcomeJson = canonical; // a handler's canonical document differs from the request: the receipt keeps it
+        }
+
+        return PushOutcome<TDocument>.Accepted(opId, version, accepted);
+    }
+
+    private static ReceiptRow Receipt(Slot slot, PushOutcome<TDocument> outcome) =>
+        new(
+            slot.Operation.OperationId,
+            slot.Fingerprint,
+            (short)outcome.Kind,
+            outcome.Version,
+            outcome.ErrorCode,
+            outcome.Message,
+            outcome.Document is null ? null : slot.OutcomeJson, // P5: an accepted request carries its own document
+            outcome.Arguments is { Count: > 0 } arguments
+                ? JsonSerializer.Serialize(new Dictionary<string, string>(arguments, StringComparer.Ordinal), SqlServerJson.Default.DictionaryStringString)
+                : null);
+
+    /// <summary>
+    /// ADR-015: every current reader's access row moves to <paramref name="version"/> (granted) and principals that just
+    /// lost access are marked revoked at the same version. A tombstone (<paramref name="readers"/> null) goes to everyone
+    /// who could read the document.
+    /// </summary>
+    private static void AddAccess(WriteBatch batch, string id, HashSet<string> before, IEnumerable<string>? readers, long version)
+    {
+        var after = readers is null ? before : readers.Where(SyncIds.IsValid).ToHashSet(StringComparer.Ordinal);
+        foreach (var principal in after)
+        {
+            batch.Access.Add(new AccessRow(id, principal, version, true));
+        }
+
+        foreach (var principal in before)
+        {
+            if (!after.Contains(principal))
+            {
+                batch.Access.Add(new AccessRow(id, principal, version, false));
+            }
+        }
+    }
+
+    private async Task WriteAsync(SqlConnection connection, SqlTransaction transaction, bool callerOwned, int feed, WriteBatch batch, CancellationToken cancellationToken)
+    {
+        var sql = new StringBuilder();
+        if (batch.Documents.Count > 0)
+        {
+            sql.Append(
+                $"""
+                UPDATE d SET [version] = r.[version], [deleted] = r.[deleted], [document] = r.[document]
+                FROM {_schema}.[documents] d JOIN @documents r ON r.[id_key] = d.[id_key] WHERE d.[feed_id] = @feed;
+                INSERT INTO {_schema}.[documents] ([feed_id], [id_key], [id], [version], [deleted], [document])
+                SELECT @feed, r.[id_key], r.[id], r.[version], r.[deleted], r.[document] FROM @documents r
+                WHERE NOT EXISTS (SELECT 1 FROM {_schema}.[documents] d WHERE d.[feed_id] = @feed AND d.[id_key] = r.[id_key]);
+
+                """);
+        }
+
+        if (batch.Access.Count > 0)
+        {
+            sql.Append(AccessSql);
+        }
+
+        if (batch.Receipts.Count > 0)
+        {
+            sql.Append(
+                $"""
+                INSERT INTO {_schema}.[receipts] ([feed_id], [operation_key], [fingerprint], [kind], [version], [error_code], [message], [document], [arguments])
+                SELECT @feed, [operation_key], [fingerprint], [kind], [version], [error_code], [message], [document], [arguments] FROM @receipts;
+
+                """);
+        }
+
+        if (batch.Sequence != batch.StartSequence)
+        {
+            sql.Append($"UPDATE {_schema}.[feeds] SET [sequence] = @sequence WHERE [feed_id] = @feed;\n");
+        }
+
+        if (!callerOwned && _options.LockTimeout > TimeSpan.Zero)
+        {
+            sql.Append("SET LOCK_TIMEOUT -1;\n");
+        }
+
+        if (sql.Length == 0)
+        {
+            return;
+        }
+
+        await using var command = Command(sql.ToString(), connection, transaction);
+        command.Parameters.Add("@feed", SqlDbType.Int).Value = feed;
+        command.Parameters.Add("@sequence", SqlDbType.BigInt).Value = batch.Sequence;
+        if (batch.Documents.Count > 0)
+        {
+            var rows = DocumentRowsTable();
+            foreach (var row in batch.Documents)
+            {
+                rows.Rows.Add(Key(row.Id), row.Id, row.Version, row.Deleted, row.Json);
+            }
+
+            AddTable(command, "@documents", "document_rows", rows);
+        }
+
+        if (batch.Access.Count > 0)
+        {
+            AddAccessTable(command, batch.Access);
+        }
+
+        if (batch.Receipts.Count > 0)
+        {
+            var rows = new DataTable();
+            rows.Columns.Add("operation_key", typeof(byte[]));
+            rows.Columns.Add("fingerprint", typeof(string));
+            rows.Columns.Add("kind", typeof(short));
+            rows.Columns.Add("version", typeof(long));
+            rows.Columns.Add("error_code", typeof(string));
+            rows.Columns.Add("message", typeof(string));
+            rows.Columns.Add("document", typeof(string));
+            rows.Columns.Add("arguments", typeof(string));
+            foreach (var row in batch.Receipts)
+            {
+                rows.Rows.Add(Key(row.OperationId), row.Fingerprint, row.Kind, (object?)row.Version ?? DBNull.Value, (object?)row.ErrorCode ?? DBNull.Value, (object?)row.Message ?? DBNull.Value, (object?)row.Document ?? DBNull.Value, (object?)row.Arguments ?? DBNull.Value);
+            }
+
+            AddTable(command, "@receipts", "receipt_rows", rows);
+        }
+
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private string AccessSql =>
+        $"""
+        UPDATE a SET [version] = r.[version], [granted] = r.[granted]
+        FROM {_schema}.[document_access] a JOIN @access r ON r.[id_key] = a.[id_key] AND r.[principal_key] = a.[principal_key] WHERE a.[feed_id] = @feed;
+        INSERT INTO {_schema}.[document_access] ([feed_id], [principal_key], [version], [id_key], [id], [granted])
+        SELECT @feed, r.[principal_key], r.[version], r.[id_key], r.[id], r.[granted] FROM @access r
+        WHERE NOT EXISTS (SELECT 1 FROM {_schema}.[document_access] a WHERE a.[feed_id] = @feed AND a.[id_key] = r.[id_key] AND a.[principal_key] = r.[principal_key]);
+
+        """;
+
+    private void AddAccessTable(SqlCommand command, List<AccessRow> access)
+    {
+        var rows = new DataTable();
+        rows.Columns.Add("id_key", typeof(byte[]));
+        rows.Columns.Add("principal_key", typeof(byte[]));
+        rows.Columns.Add("id", typeof(string));
+        rows.Columns.Add("version", typeof(long));
+        rows.Columns.Add("granted", typeof(bool));
+        foreach (var row in access)
+        {
+            rows.Rows.Add(Key(row.Id), Key(row.Principal), row.Id, row.Version, row.Granted);
+        }
+
+        AddTable(command, "@access", "access_rows", rows);
+    }
+
+    private static DataTable DocumentRowsTable()
+    {
+        var rows = new DataTable();
+        rows.Columns.Add("id_key", typeof(byte[]));
+        rows.Columns.Add("id", typeof(string));
+        rows.Columns.Add("version", typeof(long));
+        rows.Columns.Add("deleted", typeof(bool));
+        rows.Columns.Add("document", typeof(string));
+        return rows;
+    }
+
+    /// <summary>The granted bucket keys aggregated as hexadecimal <c>principal_key</c> bytes (C1 direct reads).</summary>
+    private static IEnumerable<string> Buckets(SqlDataReader reader, int ordinal) =>
+        reader.IsDBNull(ordinal)
+            ? []
+            : reader.GetString(ordinal).Split(',', StringSplitOptions.RemoveEmptyEntries).Select(hex => Encoding.BigEndianUnicode.GetString(Convert.FromHexString(hex)));
+
+    private void AddKeys(SqlCommand command, string name, IEnumerable<string> values)
+    {
+        var rows = new DataTable();
+        rows.Columns.Add("k", typeof(byte[]));
+        foreach (var value in values.Distinct(StringComparer.Ordinal))
+        {
+            rows.Rows.Add(Key(value));
+        }
+
+        AddTable(command, name, "key_list", rows);
+    }
+
+    private void AddTable(SqlCommand command, string name, string type, DataTable rows)
+    {
+        var parameter = command.Parameters.Add(name, SqlDbType.Structured);
+        parameter.TypeName = $"{_schema}.[{type}]";
+        parameter.Value = rows;
     }
 
     /// <summary>
@@ -737,7 +1501,7 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
         {
             foreach (var scope in changed)
             {
-                _committed?.Invoke(new AuthorityCommit(scope, ids ?? []));
+                Raise(new AuthorityCommit(scope, ids ?? []));
             }
         }
 
@@ -754,7 +1518,7 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
         {
             stored.UpdatedAt = Deserialize(current.Json).UpdatedAt;
             if (Serialize(stored) == current.Json
-                && (_options.Readers is not { } readers || (await ReadGrantedAsync(write, document.Id, cancellationToken).ConfigureAwait(false)).SetEquals(readers(stored))))
+                && (_readers is not { } readers || (await ReadGrantedAsync(write, document.Id, cancellationToken).ConfigureAwait(false)).SetEquals(readers(stored))))
             {
                 return new SyncPublishResult(0, 1, 0);
             }
@@ -830,7 +1594,7 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
         store.Parameters.Add("@deleted", SqlDbType.Bit).Value = document.Deleted;
         store.Parameters.Add("@document", SqlDbType.NVarChar, -1).Value = Serialize(document);
         await store.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        if (_options.Readers is { } readers)
+        if (_readers is { } readers)
         {
             await WriteAccessAsync(write, id, document.Deleted ? null : readers(document), version, cancellationToken).ConfigureAwait(false);
         }
@@ -845,31 +1609,17 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
     /// </summary>
     private async Task WriteAccessAsync(WriteScope write, string id, IEnumerable<string>? readers, long version, CancellationToken cancellationToken)
     {
-        var before = await ReadGrantedAsync(write, id, cancellationToken).ConfigureAwait(false);
-        var after = readers is null ? before : readers.Where(SyncIds.IsValid).ToHashSet(StringComparer.Ordinal);
-        var rows = after.Select(p => (Principal: p, Granted: true)).Concat(before.Where(p => !after.Contains(p)).Select(p => (Principal: p, Granted: false))).ToList();
-        foreach (var chunk in rows.Chunk(500))
+        var batch = new WriteBatch(0);
+        AddAccess(batch, id, await ReadGrantedAsync(write, id, cancellationToken).ConfigureAwait(false), readers, version);
+        if (batch.Access.Count == 0)
         {
-            var sql = new StringBuilder();
-            await using var command = Command(string.Empty, write.Connection, write.Transaction);
-            command.Parameters.Add("@feed", SqlDbType.Int).Value = write.Feed;
-            command.Parameters.Add("@id", SqlDbType.VarBinary, 512).Value = Key(id);
-            command.Parameters.Add("@name", SqlDbType.NVarChar, 256).Value = id;
-            command.Parameters.Add("@version", SqlDbType.BigInt).Value = version;
-            for (var i = 0; i < chunk.Length; i++)
-            {
-                var granted = chunk[i].Granted ? 1 : 0;
-                sql.Append(CultureInfo.InvariantCulture, $"""
-                    UPDATE {_schema}.[document_access] SET [version] = @version, [granted] = {granted} WHERE [feed_id] = @feed AND [id_key] = @id AND [principal_key] = @p{i};
-                    IF @@ROWCOUNT = 0 INSERT INTO {_schema}.[document_access] ([feed_id], [principal_key], [version], [id_key], [id], [granted]) VALUES (@feed, @p{i}, @version, @id, @name, {granted});
-
-                    """);
-                command.Parameters.Add($"@p{i}", SqlDbType.VarBinary, 512).Value = Key(chunk[i].Principal);
-            }
-
-            command.CommandText = sql.ToString();
-            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            return;
         }
+
+        await using var command = Command(AccessSql, write.Connection, write.Transaction);
+        command.Parameters.Add("@feed", SqlDbType.Int).Value = write.Feed;
+        AddAccessTable(command, batch.Access);
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<HashSet<string>> ReadGrantedAsync(WriteScope write, string id, CancellationToken cancellationToken)
@@ -894,15 +1644,21 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
     /// ADR-015: reads the caller's access rows in version order (full pages; cost follows what the caller can see). Revoked
     /// rows become removals for replicas that asked for them; others must resnapshot (<c>scope-changed</c>).
     /// </summary>
-    private async Task<PullResult<TDocument>> PullMembershipAsync(SqlConnection connection, SyncCallContext context, PullRequest request, string? key, long since, int limit, CancellationToken cancellationToken)
+    private async Task<PullResult<TDocument>> PullMembershipAsync(SqlConnection connection, SyncCallContext context, PullRequest request, string? key, long since, int limit, HashSet<string>? others, CancellationToken cancellationToken)
     {
-        var raw = new List<(long Version, bool Granted, string Id, long? DocumentVersion, string? Json)>();
+        // C1: a document still held by another subscription of the replica is not removed; leaving a subscription
+        // evicts what only it held.
+        var leaving = request.Leaving && others is not null;
+        var raw = new List<(long Version, bool Granted, string Id, long? DocumentVersion, string? Json, bool Elsewhere)>();
         long purgedThrough = 0;
+        var full = false;
         if (key is not null && SyncIds.IsValid(key))
         {
             await using var command = Command(
                 $"""
-                SELECT TOP (@take) a.[version], a.[granted], a.[id], d.[version], d.[document]
+                SELECT TOP (@take) a.[version], a.[granted], a.[id], d.[version], CASE WHEN @leaving = 1 THEN NULL ELSE d.[document] END,
+                       CASE WHEN EXISTS (SELECT 1 FROM {_schema}.[document_access] o JOIN @others k ON k.[k] = o.[principal_key]
+                                         WHERE o.[feed_id] = a.[feed_id] AND o.[id_key] = a.[id_key] AND o.[granted] = 1) THEN 1 ELSE 0 END
                 FROM {_schema}.[document_access] a
                 JOIN {_schema}.[feeds] f ON f.[feed_id] = a.[feed_id]
                 LEFT JOIN {_schema}.[documents] d ON a.[granted] = 1 AND d.[feed_id] = a.[feed_id] AND d.[id_key] = a.[id_key]
@@ -916,10 +1672,21 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
             AddFeedKey(command, context.Scope);
             command.Parameters.Add("@principal", SqlDbType.VarBinary, 512).Value = Key(key);
             command.Parameters.Add("@since", SqlDbType.BigInt).Value = since;
+            command.Parameters.Add("@leaving", SqlDbType.Bit).Value = leaving;
+            AddKeys(command, "@others", others ?? []);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            var bytes = 0L;
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                raw.Add((reader.GetInt64(0), reader.GetBoolean(1), reader.GetString(2), reader.IsDBNull(3) ? null : reader.GetInt64(3), reader.IsDBNull(4) ? null : reader.GetString(4)));
+                var json = reader.IsDBNull(4) ? null : reader.GetString(4);
+                bytes += json is null ? 0 : Encoding.UTF8.GetByteCount(json);
+                if (raw.Count > 0 && raw.Count <= limit && bytes > _options.MaxPageBytes)
+                {
+                    full = true; // P2
+                    break;
+                }
+
+                raw.Add((reader.GetInt64(0), reader.GetBoolean(1), reader.GetString(2), reader.IsDBNull(3) ? null : reader.GetInt64(3), json, reader.GetInt32(5) == 1));
             }
 
             if (await reader.NextResultAsync(cancellationToken).ConfigureAwait(false) && await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -933,8 +1700,8 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
             throw new SyncResetRequiredException("The checkpoint is older than the retention horizon.", ResetReasons.Expired);
         }
 
-        var hasMore = raw.Count > limit;
-        if (hasMore)
+        var hasMore = full || raw.Count > limit;
+        if (raw.Count > limit)
         {
             raw.RemoveAt(raw.Count - 1);
         }
@@ -957,7 +1724,14 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
                 continue;
             }
 
-            if (row.Granted && row.Json is not null)
+            if (leaving)
+            {
+                if (row.Granted && !row.Elsewhere)
+                {
+                    removals.Add(row.Id);
+                }
+            }
+            else if (row.Granted && row.Json is not null)
             {
                 var document = Deserialize(row.Json);
                 if (_options.CanRead?.Invoke(context, document) ?? true)
@@ -965,7 +1739,7 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
                     changes.Add(new RemoteChange<TDocument>(document, row.DocumentVersion!.Value));
                 }
             }
-            else if (!row.Granted && since > 0)
+            else if (!row.Granted && since > 0 && !row.Elsewhere)
             {
                 // A snapshot from the start never needs a removal: the replica holds nothing it may not see.
                 if (!acceptsRemovals)
@@ -977,10 +1751,17 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
             }
         }
 
+        if (leaving && !acceptsRemovals)
+        {
+            throw new SyncProtocolException("Leaving a subscription needs the removals feature.");
+        }
+
         var position = raw.Count > 0 ? raw[^1].Version : Math.Max(since, 0);
         return new PullResult<TDocument>(changes, FormatCheckpoint(context, position), hasMore)
         {
-            Features = [SyncFeatures.Groups, SyncFeatures.Limits, SyncFeatures.ServerTime, SyncFeatures.Retention, SyncFeatures.Removals],
+            Features = _options.Rules is null
+                ? [SyncFeatures.Groups, SyncFeatures.Limits, SyncFeatures.ServerTime, SyncFeatures.Retention, SyncFeatures.Removals]
+                : [SyncFeatures.Groups, SyncFeatures.Limits, SyncFeatures.ServerTime, SyncFeatures.Retention, SyncFeatures.Removals, SyncFeatures.Rules],
             Limits = new SyncLimits(_options.MaxOperationsPerPush, _options.MaxPageSize),
             ServerTime = _physical.NowMilliseconds(), RetentionHorizon = purgedThrough,
             Removals = acceptsRemovals ? removals : null,
@@ -998,7 +1779,17 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
     /// <summary>Locks the caller's feed row for the rest of the transaction, creating it (at the version floor) if needed.</summary>
     private async Task<(int Feed, long Sequence, long PurgedThrough)> LockFeedAsync(SqlConnection connection, SqlTransaction transaction, string scope, CancellationToken cancellationToken)
     {
-        await using var command = Command(
+        await using var command = Command(LockFeedSql, connection, transaction);
+        AddFeedKey(command, scope);
+        command.Parameters.Add("@collectionName", SqlDbType.NVarChar, 256).Value = _options.Collection;
+        command.Parameters.Add("@scopeName", SqlDbType.NVarChar, 256).Value = scope;
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+        return (reader.GetInt32(0), reader.GetInt64(1), reader.GetInt64(2));
+    }
+
+    // Reads the feed row with UPDLOCK, HOLDLOCK (held until the transaction ends), creating it at the version floor.
+    private string LockFeedSql =>
             $"""
             DECLARE @feed int, @sequence bigint, @purged bigint;
             SELECT @feed = [feed_id], @sequence = [sequence], @purged = [purged_through]
@@ -1012,217 +1803,7 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
                 SELECT @feed = CAST(SCOPE_IDENTITY() AS int), @purged = 0;
             END
             SELECT @feed, @sequence, @purged;
-            """,
-            connection,
-            transaction);
-        AddFeedKey(command, scope);
-        command.Parameters.Add("@collectionName", SqlDbType.NVarChar, 256).Value = _options.Collection;
-        command.Parameters.Add("@scopeName", SqlDbType.NVarChar, 256).Value = scope;
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
-        return (reader.GetInt32(0), reader.GetInt64(1), reader.GetInt64(2));
-    }
-
-    private async Task<PushOutcome<TDocument>> ApplyAsync(WriteScope write, PushOperation<TDocument>? operation, HashSet<string> inRequest, CancellationToken cancellationToken)
-    {
-        if (operation is null || !SyncIds.IsValid(operation.OperationId))
-        {
-            return PushOutcome<TDocument>.Rejected(operation?.OperationId ?? string.Empty, PushErrorCodes.Invalid, "Missing or invalid operation id.");
-        }
-
-        var opId = operation.OperationId;
-        if (!SyncIds.IsValid(operation.DocumentId)
-            || operation.Document is null
-            || !string.Equals(operation.Document.Id, operation.DocumentId, StringComparison.Ordinal)
-            || operation.BaseVersion is < 1)
-        {
-            return PushOutcome<TDocument>.Rejected(opId, PushErrorCodes.Invalid, "Malformed operation.");
-        }
-
-        if (!inRequest.Add(operation.DocumentId))
-        {
-            return PushOutcome<TDocument>.Rejected(opId, PushErrorCodes.Invalid, "A push may contain one operation per document.");
-        }
-
-        var json = Serialize(operation.Document);
-        var fingerprint = Fingerprint(operation, json);
-        await using (var find = Command(
-            $"SELECT [fingerprint], [kind], [version], [error_code], [message], [document], [arguments] FROM {_schema}.[receipts] WHERE [feed_id] = @feed AND [operation_key] = @operation",
-            write.Connection,
-            write.Transaction))
-        {
-            find.Parameters.Add("@feed", SqlDbType.Int).Value = write.Feed;
-            find.Parameters.Add("@operation", SqlDbType.VarBinary, 512).Value = Key(opId);
-            await using var reader = await find.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-            if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            {
-                // A replay returns the stored outcome; nothing is decided again and the write handler is not called (I04, I11).
-                if (reader.GetString(0) != fingerprint)
-                {
-                    return PushOutcome<TDocument>.Rejected(opId, PushErrorCodes.OperationIdReused, "The operation id was already used for a different request.");
-                }
-
-                return new PushOutcome<TDocument>(opId, (PushOutcomeKind)reader.GetInt16(1))
-                {
-                    Version = reader.IsDBNull(2) ? null : reader.GetInt64(2),
-                    ErrorCode = reader.IsDBNull(3) ? null : reader.GetString(3),
-                    Message = reader.IsDBNull(4) ? null : reader.GetString(4),
-                    Document = reader.IsDBNull(5) ? null : Deserialize(reader.GetString(5)),
-                    Arguments = reader.IsDBNull(6) ? null : JsonSerializer.Deserialize(reader.GetString(6), SqlServerJson.Default.DictionaryStringString),
-                    IsDuplicate = true,
-                };
-            }
-        }
-
-        var outcome = await DecideAsync(write, operation, json, cancellationToken).ConfigureAwait(false);
-        if (outcome.Kind != PushOutcomeKind.RetryLater)
-        {
-            await StoreReceiptAsync(write, operation, json, outcome, cancellationToken).ConfigureAwait(false);
-        }
-
-        return outcome;
-    }
-
-    private async Task<PushOutcome<TDocument>> DecideAsync(WriteScope write, PushOperation<TDocument> operation, string json, CancellationToken cancellationToken)
-    {
-        var opId = operation.OperationId;
-        if (operation.Document.UpdatedAt.WallTime > _physical.NowMilliseconds() + (long)_options.MaxClockSkew.TotalMilliseconds)
-        {
-            return PushOutcome<TDocument>.Rejected(opId, PushErrorCodes.ClockSkew, "The document's timestamp is too far in the future.");
-        }
-
-        var idKey = Key(operation.DocumentId);
-        StoredDocument<TDocument>? current = null;
-        await using (var read = Command($"SELECT [version], [document] FROM {_schema}.[documents] WHERE [feed_id] = @feed AND [id_key] = @id", write.Connection, write.Transaction))
-        {
-            read.Parameters.Add("@feed", SqlDbType.Int).Value = write.Feed;
-            read.Parameters.Add("@id", SqlDbType.VarBinary, 512).Value = idKey;
-            await using var reader = await read.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-            if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            {
-                try
-                {
-                    current = new StoredDocument<TDocument>(Deserialize(reader.GetString(1)), reader.GetInt64(0));
-                }
-                catch (Exception failure) when (failure is JsonException or InvalidOperationException or NotSupportedException)
-                {
-                    return OperationFailures.Reject<TDocument>(opId, PushErrorCodes.InvalidDocument, failure); // A3
-                }
-            }
-        }
-
-        if (current is null && operation.BaseVersion is { } baseVersion && baseVersion <= write.PurgedThrough)
-        {
-            return PushOutcome<TDocument>.Rejected(opId, PushErrorCodes.BaseExpired, "The document no longer exists on the server.");
-        }
-
-        // ADR-015: only a current reader may change an existing document.
-        if (current is not null && _options.PrincipalKey is { } principalKey
-            && (principalKey(write.Context) is not { } key || !(await ReadGrantedAsync(write, operation.DocumentId, cancellationToken).ConfigureAwait(false)).Contains(key)))
-        {
-            return PushOutcome<TDocument>.Rejected(opId, PushErrorCodes.Forbidden);
-        }
-
-        // A3: application hooks that throw reject this operation only.
-        bool permitted;
-        string? invalid;
-        try
-        {
-            permitted = _options.CanWrite is not { } canWrite || canWrite(write.Context, operation, current?.Document);
-            invalid = permitted ? _options.Validator?.Invoke(write.Context, operation, current?.Document) : null;
-        }
-        catch (Exception failure) when (OperationFailures.IsDeterministic(failure))
-        {
-            return OperationFailures.Reject<TDocument>(opId, PushErrorCodes.ServerError, failure);
-        }
-
-        if (!permitted)
-        {
-            return PushOutcome<TDocument>.Rejected(opId, PushErrorCodes.Forbidden);
-        }
-
-        if (invalid is { } error)
-        {
-            return PushOutcome<TDocument>.Rejected(opId, error);
-        }
-
-        if (current is not null && operation.BaseVersion != current.Version)
-        {
-            return PushOutcome<TDocument>.Conflict(opId, current.Version, current.Document);
-        }
-
-        var canonical = json;
-        if (_options.WriteHandler is { } handler)
-        {
-            write.Transaction.Save(OperationSavepoint);
-            var offered = operation with { Document = Deserialize(json) };
-            var stored = current is null ? null : new StoredDocument<TDocument>(Deserialize(Serialize(current.Document)), current.Version);
-            SyncWriteDecision<TDocument>? decision;
-            try
-            {
-                decision = await handler.HandleAsync(new SyncWriteContext<TDocument>(write.Context, offered, stored, write.Connection, write.Transaction), cancellationToken).ConfigureAwait(false)
-                    ?? throw new InvalidOperationException("The write handler returned no decision.");
-            }
-            catch (Exception failure) when (OperationFailures.IsDeterministic(failure))
-            {
-                // A3: undo whatever the handler wrote, and reject this operation only.
-                write.Transaction.Rollback(OperationSavepoint);
-                return OperationFailures.Reject<TDocument>(opId, PushErrorCodes.ServerError, failure);
-            }
-            switch (decision.Kind)
-            {
-                case SyncWriteDecisionKind.Accept:
-                    if (!string.Equals(decision.Document!.Id, operation.DocumentId, StringComparison.Ordinal))
-                    {
-                        throw new InvalidOperationException("The write handler accepted a document with a different id.");
-                    }
-
-                    canonical = Serialize(decision.Document);
-                    break;
-
-                case SyncWriteDecisionKind.Conflict:
-                    write.Transaction.Rollback(OperationSavepoint);
-                    return current is null
-                        ? throw new InvalidOperationException("The write handler answered a conflict for a document that does not exist.")
-                        : PushOutcome<TDocument>.Conflict(opId, current.Version, current.Document);
-
-                case SyncWriteDecisionKind.Reject:
-                    write.Transaction.Rollback(OperationSavepoint);
-                    return PushOutcome<TDocument>.Rejected(opId, decision.ErrorCode!, decision.Message) with { Arguments = decision.Arguments };
-
-                default:
-                    write.Transaction.Rollback(OperationSavepoint);
-                    return PushOutcome<TDocument>.RetryLater(opId, decision.ErrorCode!, decision.Message);
-            }
-        }
-
-        var accepted = Deserialize(canonical);
-        var version = await WriteDocumentAsync(write, operation.DocumentId, current is not null, accepted, cancellationToken).ConfigureAwait(false);
-        return PushOutcome<TDocument>.Accepted(opId, version, accepted);
-    }
-
-    private async Task StoreReceiptAsync(WriteScope write, PushOperation<TDocument> operation, string json, PushOutcome<TDocument> outcome, CancellationToken cancellationToken)
-    {
-        await using var command = Command(
-            $"""
-            INSERT INTO {_schema}.[receipts] ([feed_id], [operation_key], [fingerprint], [kind], [version], [error_code], [message], [document], [arguments])
-            VALUES (@feed, @operation, @fingerprint, @kind, @version, @error, @message, @document, @arguments)
-            """,
-            write.Connection,
-            write.Transaction);
-        command.Parameters.Add("@feed", SqlDbType.Int).Value = write.Feed;
-        command.Parameters.Add("@operation", SqlDbType.VarBinary, 512).Value = Key(operation.OperationId);
-        command.Parameters.Add("@fingerprint", SqlDbType.Char, 64).Value = Fingerprint(operation, json);
-        command.Parameters.Add("@kind", SqlDbType.SmallInt).Value = (short)outcome.Kind;
-        command.Parameters.Add("@version", SqlDbType.BigInt).Value = (object?)outcome.Version ?? DBNull.Value;
-        command.Parameters.Add("@error", SqlDbType.NVarChar, 256).Value = (object?)outcome.ErrorCode ?? DBNull.Value;
-        command.Parameters.Add("@message", SqlDbType.NVarChar, -1).Value = (object?)outcome.Message ?? DBNull.Value;
-        command.Parameters.Add("@document", SqlDbType.NVarChar, -1).Value = outcome.Document is { } document ? Serialize(document) : DBNull.Value;
-        command.Parameters.Add("@arguments", SqlDbType.NVarChar, -1).Value = outcome.Arguments is { Count: > 0 } arguments
-            ? JsonSerializer.Serialize(new Dictionary<string, string>(arguments, StringComparer.Ordinal), SqlServerJson.Default.DictionaryStringString)
-            : DBNull.Value;
-        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-    }
+            """;
 
     private async Task<T> InTransactionAsync<T>(DbTransaction? caller, Func<SqlConnection, SqlTransaction, Task<T>> work, CancellationToken cancellationToken)
     {
@@ -1316,7 +1897,9 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
     private PushOutcome<TDocument> Visible(SyncCallContext context, bool acceptsHidden, PushOutcome<TDocument> outcome) =>
         outcome.Document is { } document
         && ((_options.CanRead is { } canRead && !canRead(context, document))
-            || (_options.PrincipalKey is { } principalKey && (principalKey(context) is not { } key || !_options.Readers!(document).Contains(key, StringComparer.Ordinal))))
+            || (_options.Rules is { } rules
+                ? !rules.Admits(context, rules.BucketsOf(document))
+                : _principalKey is { } principalKey && (principalKey(context) is not { } key || !_readers!(document).Contains(key, StringComparer.Ordinal))))
             ? acceptsHidden && outcome.Kind == PushOutcomeKind.Accepted
                 ? outcome with { Document = null } // A4: committed, but no longer readable by this caller
                 : PushOutcome<TDocument>.Rejected(outcome.OperationId, PushErrorCodes.Forbidden) with { IsDuplicate = outcome.IsDuplicate }
@@ -1348,7 +1931,7 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
             $"{_options.Collection.Length}:{_options.Collection}|{context.Scope.Length}:{context.Scope}|{fingerprint.Length}:{fingerprint}");
 
         // With membership a checkpoint names a position in one principal's view.
-        if (_options.PrincipalKey is { } principalKey)
+        if (_principalKey is { } principalKey)
         {
             var key = principalKey(context) ?? string.Empty;
             text += string.Create(CultureInfo.InvariantCulture, $"|{key.Length}:{key}");
@@ -1394,6 +1977,58 @@ public sealed class SqlServerSyncAuthority<TDocument> : ISyncAuthority<TDocument
         new(SyncErrorCodes.Unavailable, "The database is temporarily unavailable.", isTransient: true, retryAfter: TimeSpan.FromSeconds(1), innerException: error);
 
     private sealed record StoredJson(bool Deleted, string Json);
+
+    private sealed class Slot(PushOperation<TDocument> operation, string json, string fingerprint)
+    {
+        public PushOperation<TDocument> Operation { get; } = operation;
+
+        public string Json { get; } = json;
+
+        public string Fingerprint { get; } = fingerprint;
+
+        /// <summary>The document JSON a receipt keeps: a conflict's current state, or a handler's canonical document.</summary>
+        public string? OutcomeJson { get; set; }
+    }
+
+    private sealed record StoredReceipt(string Fingerprint, PushOutcomeKind Kind, long? Version, string? ErrorCode, string? Message, string? Document, string? Arguments);
+
+    private sealed record DocumentRow(string Id, long Version, bool Deleted, string Json);
+
+    private sealed record AccessRow(string Id, string Principal, long Version, bool Granted);
+
+    private sealed record ReceiptRow(string OperationId, string Fingerprint, short Kind, long? Version, string? ErrorCode, string? Message, string? Document, string? Arguments);
+
+    private sealed class FeedState
+    {
+        public int Feed;
+        public long Sequence;
+        public long PurgedThrough;
+        public Dictionary<string, StoredReceipt> Receipts { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, (long Version, string Json)> Documents { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, HashSet<string>> Granted { get; } = new(StringComparer.Ordinal);
+    }
+
+    /// <summary>Rows decided so far, written in one round trip at the end; a failed dependency group truncates them.</summary>
+    private sealed class WriteBatch(long sequence)
+    {
+        public long StartSequence { get; } = sequence;
+        public long Sequence { get; private set; } = sequence;
+        public List<DocumentRow> Documents { get; } = [];
+        public List<AccessRow> Access { get; } = [];
+        public List<ReceiptRow> Receipts { get; } = [];
+
+        public long NextVersion() => ++Sequence;
+
+        public (int Documents, int Access, int Receipts, long Sequence) Mark() => (Documents.Count, Access.Count, Receipts.Count, Sequence);
+
+        public void Reset((int Documents, int Access, int Receipts, long Sequence) mark)
+        {
+            Documents.RemoveRange(mark.Documents, Documents.Count - mark.Documents);
+            Access.RemoveRange(mark.Access, Access.Count - mark.Access);
+            Receipts.RemoveRange(mark.Receipts, Receipts.Count - mark.Receipts);
+            Sequence = mark.Sequence;
+        }
+    }
 
     private sealed record WriteScope(SqlConnection Connection, SqlTransaction Transaction, SyncCallContext Context, int Feed, long PurgedThrough, Func<long> NextVersion);
 }

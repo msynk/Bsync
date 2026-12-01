@@ -8,6 +8,15 @@ public enum SyncPeerSignal
 
     /// <summary>A follower wrote locally and asks the session holding the replication lease to sync now.</summary>
     SyncRequested = 1,
+
+    /// <summary>
+    /// A follower became visible (its tab is shown) while the lease holder may be hidden and throttled: a hidden lease
+    /// holder hands the lease over (E1).
+    /// </summary>
+    Visible = 2,
+
+    /// <summary>The lease holder released the lease for a visible session; followers try to take it at once (E1).</summary>
+    Released = 3,
 }
 
 /// <summary>One message between sessions sharing a replica.</summary>

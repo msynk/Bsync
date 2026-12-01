@@ -1,3 +1,4 @@
+#pragma warning disable CS0618 // B12 retired these types; they stay tested until they are removed
 using Bsync.Blobs;
 using Bsync.Storage;
 using System.Security.Cryptography;

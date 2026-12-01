@@ -86,6 +86,10 @@ public sealed class InMemoryAuthorityDriver : IAuthorityConformanceDriver
                 ScopeFingerprint = options.ScopeFingerprint,
                 Readers = options.Readers,
                 PrincipalKey = options.PrincipalKey,
+                Rules = options.Rules,
+                CanChangeReaders = options.CanChangeReaders,
+                MaxDocumentBytes = options.MaxDocumentBytes,
+                MaxPageBytes = options.MaxPageBytes,
                 RestoreFrom = restoreFrom,
                 VersionFloor = versionFloor,
             });

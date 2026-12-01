@@ -6,6 +6,7 @@
 
   <ItemGroup>
     <PackageReference Include="Bsync" />
+    <PackageReference Include="Bsync.Offline" />
     <PackageReference Include="Bsync.Blazor" />
     <PackageReference Include="Bsync.Server.AspNetCore" />
     <PackageReference Include="Bsync.Server.PostgreSql" />

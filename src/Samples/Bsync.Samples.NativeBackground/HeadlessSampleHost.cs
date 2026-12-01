@@ -1,3 +1,4 @@
+using Bsync.Maui;
 using Bsync.Client;
 using Bsync.Storage;
 using Bsync.Storage.Sqlite;
@@ -21,7 +22,7 @@ public sealed partial class HeadlessSampleHost(string directory)
     public void Initialize()
     {
         Directory.CreateDirectory(directory);
-        NativeBackgroundRuntime.Current = new(OpenAsync, AccountsAsync);
+        BackgroundSyncRuntime.Current = new(OpenAsync, AccountsAsync);
     }
     /// <summary>Explicit foreground provisioning, followed by durable work and a best-effort scheduler request.</summary>
     public async Task<BackgroundWorkOutcome> RequestDemoAsync(IBackgroundWorkScheduler scheduler, CancellationToken cancellationToken = default)

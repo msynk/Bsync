@@ -31,6 +31,9 @@ public enum AuthorityCapabilities
     /// </summary>
     Membership = 32,
 
+    /// <summary>The authority supports declarative sync rules (<see cref="AuthorityConformanceOptions.Rules"/>, C1).</summary>
+    Rules = 64,
+
     /// <summary>Everything above.</summary>
-    All = Groups | ScopeIsolation | Retention | NewEpoch | Publisher | Membership,
+    All = Groups | ScopeIsolation | Retention | NewEpoch | Publisher | Membership | Rules,
 }

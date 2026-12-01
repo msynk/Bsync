@@ -111,7 +111,40 @@ public sealed partial class IndexedDbLocalStore<TDocument> : ILocalStore<TDocume
     {
         ArgumentNullException.ThrowIfNull(id);
         var read = await ReadManyAsync([id], cancellationToken).ConfigureAwait(false);
+        Remember([id], read.Records);
         return read.Records[0] is { } record ? ToRecord(record) : null;
+    }
+
+    // P10: the stored state (with its stamp) of records this tab last read or wrote, so a local write usually needs one
+    // call (the commit). A guess that is no longer current costs nothing but a retry: the commit compares stamps and
+    // answers a conflict with the current records. Bounded; cleared when it grows too large.
+    private readonly Dictionary<string, IdbRecord?> _known = new(StringComparer.Ordinal);
+    private readonly Lock _knownGate = new();
+    private (int Count, long At)? _dirtyAfterCommit;
+
+    private void Remember(IReadOnlyList<string> ids, IReadOnlyList<IdbRecord?> records)
+    {
+        lock (_knownGate)
+        {
+            if (_known.Count > 4096)
+            {
+                _known.Clear();
+            }
+
+            for (var i = 0; i < ids.Count; i++)
+            {
+                _known[ids[i]] = records[i];
+            }
+        }
+    }
+
+    private void Forget()
+    {
+        lock (_knownGate)
+        {
+            _known.Clear();
+            _dirtyAfterCommit = null;
+        }
     }
 
     /// <inheritdoc />
@@ -150,17 +183,44 @@ public sealed partial class IndexedDbLocalStore<TDocument> : ILocalStore<TDocume
         CancellationToken cancellationToken)
     {
         var ids = updates.Select(u => u.Id).ToArray();
+
+        // P10: start from what this tab knows; an id it has never seen is assumed absent (a new document). A wrong guess
+        // is answered with the current records, which the next attempt uses.
+        var known = new List<IdbRecord?>(ids.Length);
+        var guessed = false;
+        lock (_knownGate)
+        {
+            foreach (var id in ids)
+            {
+                guessed |= !_known.TryGetValue(id, out var record);
+                known.Add(record);
+            }
+        }
+
+        var read = new IdbRead(known, null);
         for (var attempt = 1; ; attempt++)
         {
-            var read = await ReadManyAsync(ids, cancellationToken).ConfigureAwait(false);
             var entries = new List<IdbCommitEntry>(updates.Count);
             var results = new List<RecordUpdateResult<TDocument>>(updates.Count);
             HlcTimestamp? highWater = null;
+            var reread = false;
             for (var i = 0; i < updates.Count; i++)
             {
                 var stored = read.Records[i];
                 var existing = stored is null ? null : ToRecord(stored);
-                var next = updates[i].Transform(existing);
+                SyncRecord<TDocument>? next;
+                try
+                {
+                    next = updates[i].Transform(existing);
+                }
+                catch when (guessed)
+                {
+                    // A transform that needs the record (or refuses a missing one) was given a guess: read, then decide
+                    // again; a second failure on the real state is the caller's.
+                    reread = true;
+                    break;
+                }
+
                 if (next is null)
                 {
                     // A pure transform left its input alone, so it is the result; none when the caller ignores it (P10).
@@ -186,6 +246,15 @@ public sealed partial class IndexedDbLocalStore<TDocument> : ILocalStore<TDocume
                 }
             }
 
+            if (reread)
+            {
+                read = await ReadManyAsync(ids, cancellationToken).ConfigureAwait(false);
+                Remember(ids, read.Records);
+                guessed = false;
+                attempt--;
+                continue;
+            }
+
             var meta = highWater is null && cursor is null
                 ? null
                 : new IdbMetaUpdate(
@@ -193,7 +262,7 @@ public sealed partial class IndexedDbLocalStore<TDocument> : ILocalStore<TDocume
                     cursor is { } c ? new IdbCursor(c.Checkpoint.Value, c.Generation.ToString(CultureInfo.InvariantCulture), c.Resnapshot, c.PurgeMissing) : null);
 
             cancellationToken.ThrowIfCancellationRequested();
-            var outcome = await Call(() => _module.InvokeAsync<string>(
+            var answer = await Call(() => _module.InvokeAsync<string>(
                 "commit",
                 CancellationToken.None,
                 _handle,
@@ -201,11 +270,37 @@ public sealed partial class IndexedDbLocalStore<TDocument> : ILocalStore<TDocume
                 JsonSerializer.Serialize(entries, IdbJsonContext.Default.ListIdbCommitEntry),
                 meta is null ? null : JsonSerializer.Serialize(meta, IdbJsonContext.Default.IdbMetaUpdate),
                 _indexSignature)).ConfigureAwait(false);
+            var outcome = JsonSerializer.Deserialize(answer, IdbJsonContext.Default.IdbCommitResult)!;
 
-            if (outcome == "ok")
+            if (outcome.Outcome == "ok")
             {
+                // The records as stored now, with their new stamps, are what this tab knows next.
+                var stored = new List<IdbRecord?>(ids.Length);
+                for (var i = 0; i < ids.Length; i++)
+                {
+                    if (entries[i].Record is { } written)
+                    {
+                        written.Stamp = outcome.Stamps![i];
+                        stored.Add(written);
+                    }
+                    else
+                    {
+                        stored.Add(read.Records[i]);
+                    }
+                }
+
+                Remember(ids, stored);
+                lock (_knownGate)
+                {
+                    _dirtyAfterCommit = (outcome.Dirty, Environment.TickCount64);
+                }
+
                 return results;
             }
+
+            read = new IdbRead(outcome.Records!, null);
+            Remember(ids, read.Records);
+            guessed = false; // the records are now as stored
 
             if (attempt >= _maxAttempts)
             {
@@ -226,8 +321,23 @@ public sealed partial class IndexedDbLocalStore<TDocument> : ILocalStore<TDocume
     }
 
     /// <inheritdoc />
-    public Task<int> CountDirtyAsync(CancellationToken cancellationToken = default) =>
-        Call(() => _module.InvokeAsync<int>("countDirty", cancellationToken, _handle, _collection).AsTask());
+    /// <remarks>
+    /// Right after a commit of this store (within 250 ms), answers with the count that commit took in its own
+    /// transaction instead of another call (P10); the count after a local write is what a session reads next.
+    /// </remarks>
+    public Task<int> CountDirtyAsync(CancellationToken cancellationToken = default)
+    {
+        lock (_knownGate)
+        {
+            if (_dirtyAfterCommit is { } recent && Environment.TickCount64 - recent.At < 250)
+            {
+                _dirtyAfterCommit = null;
+                return Task.FromResult(recent.Count);
+            }
+        }
+
+        return Call(() => _module.InvokeAsync<int>("countDirty", cancellationToken, _handle, _collection).AsTask());
+    }
 
     /// <inheritdoc />
     public Task<IReadOnlyList<SyncRecord<TDocument>>> GetStaleAsync(long generation, int limit, CancellationToken cancellationToken = default) =>
@@ -264,6 +374,7 @@ public sealed partial class IndexedDbLocalStore<TDocument> : ILocalStore<TDocume
     /// <inheritdoc />
     public async Task<int> PurgeAsync(IReadOnlyList<string> ids, long generation, CancellationToken cancellationToken = default)
     {
+        Forget();
         ArgumentNullException.ThrowIfNull(ids);
         cancellationToken.ThrowIfCancellationRequested();
         await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -280,16 +391,16 @@ public sealed partial class IndexedDbLocalStore<TDocument> : ILocalStore<TDocume
     /// <inheritdoc />
     public async Task<IReadOnlyList<TDocument>> QueryAsync(bool includeDeleted = false, CancellationToken cancellationToken = default)
     {
-        var json = await Call(() => _module.InvokeAsync<string>("query", cancellationToken, _handle, _collection, includeDeleted)).ConfigureAwait(false);
-        return JsonSerializer.Deserialize(json, IdbJsonContext.Default.ListString)!.Select(Deserialize).ToList();
+        var utf8 = await Call(() => _module.InvokeAsync<byte[]>("query", cancellationToken, _handle, _collection, includeDeleted)).ConfigureAwait(false);
+        return Documents(utf8)!;
     }
 
     /// <inheritdoc />
     public async Task<IReadOnlyList<TDocument>> QueryPageAsync(string? afterId, int limit, bool includeDeleted = false, CancellationToken cancellationToken = default)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
-        var json = await Call(() => _module.InvokeAsync<string>("queryPage", cancellationToken, _handle, _collection, afterId, limit, includeDeleted)).ConfigureAwait(false);
-        return JsonSerializer.Deserialize(json, IdbJsonContext.Default.ListString)!.Select(Deserialize).ToList();
+        var utf8 = await Call(() => _module.InvokeAsync<byte[]>("queryPage", cancellationToken, _handle, _collection, afterId, limit, includeDeleted)).ConfigureAwait(false);
+        return Documents(utf8)!;
     }
 
     /// <inheritdoc />
@@ -299,7 +410,7 @@ public sealed partial class IndexedDbLocalStore<TDocument> : ILocalStore<TDocume
         ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
         if (Maintains(query.Index))
         {
-            var json = await Call(() => _module.InvokeAsync<string>(
+            var utf8 = await Call(() => _module.InvokeAsync<byte[]>(
                 "queryIndex",
                 cancellationToken,
                 _handle,
@@ -314,9 +425,9 @@ public sealed partial class IndexedDbLocalStore<TDocument> : ILocalStore<TDocume
                 after?.Id,
                 query.IsDescending,
                 limit)).ConfigureAwait(false);
-            if (json != "null")
+            if (Documents(utf8) is { } page)
             {
-                return JsonSerializer.Deserialize(json, IdbJsonContext.Default.ListString)!.Select(Deserialize).ToList();
+                return page;
             }
         }
 
@@ -455,6 +566,20 @@ public sealed partial class IndexedDbLocalStore<TDocument> : ILocalStore<TDocume
     /// </summary>
     public Task<bool> RequestPersistenceAsync(CancellationToken cancellationToken = default) =>
         Call(() => _module.InvokeAsync<bool>("requestPersistence", cancellationToken).AsTask());
+
+    /// <summary>
+    /// The browser's estimate of this origin's storage use and quota (<c>navigator.storage.estimate()</c>, E3), or
+    /// <see langword="null"/> where the browser does not offer one. Approximate; never a promise that a write fits.
+    /// </summary>
+    public async Task<Bsync.Client.StorageEstimate?> EstimateStorageAsync(CancellationToken cancellationToken = default)
+    {
+        var json = await Call(() => _module.InvokeAsync<string>("estimate", cancellationToken)).ConfigureAwait(false);
+        using var document = JsonDocument.Parse(json);
+        return document.RootElement.GetProperty("usage") is { ValueKind: JsonValueKind.Number } usage
+            && document.RootElement.GetProperty("quota") is { ValueKind: JsonValueKind.Number } quota
+            ? new Bsync.Client.StorageEstimate(usage.GetInt64(), quota.GetInt64())
+            : null;
+    }
 
     /// <inheritdoc />
     public async ValueTask DisposeAsync()
@@ -617,6 +742,32 @@ public sealed partial class IndexedDbLocalStore<TDocument> : ILocalStore<TDocume
         };
 
     private string Serialize(TDocument document) => JsonSerializer.Serialize(document, _typeInfo);
+
+    /// <summary>
+    /// P9: a JSON array of documents as UTF-8 bytes, read in one pass with the document's metadata; null for <c>null</c>
+    /// (the store could not answer from its index).
+    /// </summary>
+    private List<TDocument>? Documents(byte[] utf8)
+    {
+        var reader = new Utf8JsonReader(utf8);
+        if (!reader.Read() || reader.TokenType == JsonTokenType.Null)
+        {
+            return null;
+        }
+
+        if (reader.TokenType != JsonTokenType.StartArray)
+        {
+            throw new JsonException("Expected an array of documents.");
+        }
+
+        var documents = new List<TDocument>();
+        while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
+        {
+            documents.Add(JsonSerializer.Deserialize(ref reader, _typeInfo) ?? throw new JsonException("A stored document is null."));
+        }
+
+        return documents;
+    }
 
     private TDocument Deserialize(string json) =>
         JsonSerializer.Deserialize(json, _typeInfo) ?? throw new InvalidDataException("A stored document deserialized to null.");

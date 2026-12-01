@@ -35,6 +35,27 @@ public static class SyncFeatures
     public const string PullBatch = "pull-batch";
 
     /// <summary>
+    /// The server offers <c>POST {prefix}/push</c> for the collections of one group: the pushes of several collections in
+    /// one request (task C3; protocol §8.5). Each collection's operations are decided as by its own endpoint; there is no
+    /// atomicity across collections.
+    /// </summary>
+    public const string PushBatch = "push-batch";
+
+    /// <summary>
+    /// The server offers <c>POST {prefix}/stream</c> for the collections of one group (task C2, protocol §8.6): one
+    /// Server-Sent Events connection that carries pull pages, not only hints, from checkpoints the client names, and
+    /// continues from each page's checkpoint after every commit in the caller's scope.
+    /// </summary>
+    public const string PullStream = "pull-stream";
+
+    /// <summary>
+    /// The collection replicates by server-defined sync rules (C1): a replica pulls per subscription
+    /// (<see cref="PullRequest.Subscription"/>), a pull without one returns nothing, and leaving a subscription evicts what
+    /// only it held (<see cref="PullRequest.Leaving"/>).
+    /// </summary>
+    public const string Rules = "rules";
+
+    /// <summary>
     /// The pull response carries the server's retention horizon (<see cref="PullResult{TDocument}.RetentionHorizon"/>):
     /// replicas drop their own clean tombstones at or below it, which the server has already forgotten (task D4).
     /// </summary>

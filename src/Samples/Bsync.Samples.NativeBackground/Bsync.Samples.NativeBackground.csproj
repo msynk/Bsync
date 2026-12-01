@@ -11,6 +11,10 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../Bsync/Bsync/Bsync.csproj" />
+    <ProjectReference Include="..\..\Bsync\Bsync.Offline\Bsync.Offline.csproj" />
+    <ProjectReference Include="../../Bsync/Bsync.Maui/Bsync.Maui.csproj" Condition="'$(NativeBackgroundTarget)' == ''" />
+    <!-- Restore ignores AdditionalProperties, so a platform build compiles the Bsync.Maui sources directly. -->
+    <Compile Include="../../Bsync/Bsync.Maui/*.cs" Link="Maui/%(Filename)%(Extension)" Condition="'$(NativeBackgroundTarget)' != ''" />
     <ProjectReference Include="../../Bsync/Bsync.Storage.Sqlite/Bsync.Storage.Sqlite.csproj" />
   </ItemGroup>
   <ItemGroup Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'android'">

@@ -120,16 +120,60 @@ public sealed class SyncEngine<TDocument>
     }
 
     /// <summary>Returns the app-visible documents in the local store.</summary>
-    public Task<IReadOnlyList<TDocument>> QueryAsync(bool includeDeleted = false, CancellationToken cancellationToken = default) =>
-        _store.QueryAsync(includeDeleted, cancellationToken);
+    public async Task<IReadOnlyList<TDocument>> QueryAsync(bool includeDeleted = false, CancellationToken cancellationToken = default) =>
+        Upgraded(await _store.QueryAsync(includeDeleted, cancellationToken).ConfigureAwait(false));
 
     /// <summary>Returns up to <paramref name="limit"/> app-visible documents after <paramref name="afterId"/>, in ordinal id order (bounded paging).</summary>
-    public Task<IReadOnlyList<TDocument>> QueryPageAsync(string? afterId, int limit, bool includeDeleted = false, CancellationToken cancellationToken = default) =>
-        _store.QueryPageAsync(afterId, limit, includeDeleted, cancellationToken);
+    public async Task<IReadOnlyList<TDocument>> QueryPageAsync(string? afterId, int limit, bool includeDeleted = false, CancellationToken cancellationToken = default) =>
+        Upgraded(await _store.QueryPageAsync(afterId, limit, includeDeleted, cancellationToken).ConfigureAwait(false));
 
     /// <summary>Returns up to <paramref name="limit"/> live documents of an index range after <paramref name="after"/> (ADR-018).</summary>
-    public Task<IReadOnlyList<TDocument>> QueryIndexAsync(SyncIndexQuery<TDocument> query, SyncIndexCursor? after, int limit, CancellationToken cancellationToken = default) =>
-        _store.QueryIndexAsync(query, after, limit, cancellationToken);
+    public async Task<IReadOnlyList<TDocument>> QueryIndexAsync(SyncIndexQuery<TDocument> query, SyncIndexCursor? after, int limit, CancellationToken cancellationToken = default) =>
+        Upgraded(await _store.QueryIndexAsync(query, after, limit, cancellationToken).ConfigureAwait(false));
+
+    // C5: documents stored by an older app, in the current shape.
+    private IReadOnlyList<TDocument> Upgraded(IReadOnlyList<TDocument> documents) =>
+        _options.Upgrade is { } upgrade ? [.. documents.Select(upgrade)] : documents;
+
+    private SyncRecord<TDocument>? Upgraded(SyncRecord<TDocument>? record) =>
+        _options.Upgrade is not { } upgrade || record is null
+            ? record
+            : record with
+            {
+                Current = upgrade(record.Current),
+                Base = record.Base is { } baseDocument ? upgrade(baseDocument) : null,
+                Pending = record.Pending is { } pending ? pending with { Payload = upgrade(pending.Payload) } : null,
+                Observed = record.Observed is { } observed ? upgrade(observed) : null,
+                Conflict = record.Conflict is { } conflict
+                    ? conflict with { Server = upgrade(conflict.Server), Local = upgrade(conflict.Local), Base = conflict.Base is { } b ? upgrade(b) : null }
+                    : null,
+            };
+
+    /// <summary>
+    /// Rewrites up to <paramref name="limit"/> stored records after <paramref name="afterId"/> in the current shape with
+    /// <see cref="SyncOptions{TDocument}.Upgrade"/> (C5), so index keys and pushes no longer depend on the lazy upgrade.
+    /// Sync state (pending work, versions, conflicts) is unchanged. Returns the id to continue after, or
+    /// <see langword="null"/> when every record was visited: call it in pages, for example at start-up or when idle.
+    /// </summary>
+    public async Task<string?> UpgradeStoredAsync(string? afterId = null, int limit = 200, CancellationToken cancellationToken = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
+        if (_options.Upgrade is null)
+        {
+            return null;
+        }
+
+        var page = await _store.QueryPageAsync(afterId, limit, includeDeleted: true, cancellationToken).ConfigureAwait(false);
+        if (page.Count == 0)
+        {
+            return null;
+        }
+
+        await _store.UpdateAsync(
+            [.. page.Select(document => new RecordUpdate<TDocument>(document.Id, record => Upgraded(record)) { ResultUnused = true })],
+            cancellationToken: cancellationToken).ConfigureAwait(false);
+        return page.Count < limit ? null : page[^1].Id;
+    }
 
     /// <summary>Whether index queries read stored keys, rebuilding unusable keys first when allowed (P11).</summary>
     public Task<bool> PrepareIndexAsync(SyncIndex<TDocument> index, CancellationToken cancellationToken = default) =>
@@ -144,8 +188,8 @@ public sealed class SyncEngine<TDocument>
         _store.CountIndexAsync(query, cancellationToken);
 
     /// <summary>Returns the stored record (including sync metadata) for <paramref name="id"/>.</summary>
-    public Task<SyncRecord<TDocument>?> GetAsync(string id, CancellationToken cancellationToken = default) =>
-        _store.GetAsync(id, cancellationToken);
+    public async Task<SyncRecord<TDocument>?> GetAsync(string id, CancellationToken cancellationToken = default) =>
+        Upgraded(await _store.GetAsync(id, cancellationToken).ConfigureAwait(false));
 
     /// <summary>
     /// Registers <paramref name="onChange"/> to be called after every committed store transaction made by
@@ -1476,7 +1520,8 @@ public sealed class SyncEngine<TDocument>
         {
             if (result.Record is { IsPushable: true, Pending: { } pending } record)
             {
-                operations.Add(new PushOperation<TDocument>(pending.OperationId, record.Current.Id, pending.BaseVersion, pending.Payload) { Group = pending.Group, GroupSize = pending.GroupSize });
+                var payload = _options.Upgrade is { } upgrade ? upgrade(pending.Payload) : pending.Payload; // C5: pushed in the current shape
+                operations.Add(new PushOperation<TDocument>(pending.OperationId, record.Current.Id, pending.BaseVersion, payload) { Group = pending.Group, GroupSize = pending.GroupSize });
             }
         }
 

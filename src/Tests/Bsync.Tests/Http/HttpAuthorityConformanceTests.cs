@@ -48,6 +48,7 @@ public sealed class HttpAuthorityConformanceTests : AuthorityConformanceTests
             var client = app.GetTestServer().CreateClient();
             client.DefaultRequestHeaders.Add(TestAuthHandler.UserHeader, caller.Principal.FindFirst(ClaimTypes.Name)?.Value ?? "anonymous");
             client.DefaultRequestHeaders.Add(TestAuthHandler.TenantHeader, caller.Scope);
+            client.DefaultRequestHeaders.Add(TestAuthHandler.ProjectsHeader, string.Join(',', caller.Principal.FindAll("project").Select(c => c.Value)));
             return client;
         }
 

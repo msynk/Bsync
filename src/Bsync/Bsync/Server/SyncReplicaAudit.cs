@@ -24,6 +24,13 @@ public interface ISyncReplicaAudit
 
     /// <summary>The acknowledgements of <paramref name="replica"/>, oldest first.</summary>
     Task<IReadOnlyList<ReplicaAcknowledgement>> GetAsync(string replica, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// The latest acknowledgement of each replica, collection and scope whose latest acknowledgement is older than
+    /// <paramref name="before"/>: replicas that stopped syncing (O2), oldest first, at most <paramref name="limit"/>.
+    /// </summary>
+    Task<IReadOnlyList<ReplicaAcknowledgement>> GetQuietAsync(DateTimeOffset before, int limit = 100, CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException("This replica audit cannot list quiet replicas.");
 }
 
 /// <summary>An <see cref="ISyncReplicaAudit"/> in memory (tests, development). Repeated checkpoints are recorded once.</summary>
@@ -54,6 +61,20 @@ public sealed class InMemorySyncReplicaAudit : ISyncReplicaAudit
         lock (_gate)
         {
             return Task.FromResult<IReadOnlyList<ReplicaAcknowledgement>>([.. _acknowledgements.Where(a => a.Replica == replica)]);
+        }
+    }
+
+    /// <inheritdoc />
+    public Task<IReadOnlyList<ReplicaAcknowledgement>> GetQuietAsync(DateTimeOffset before, int limit = 100, CancellationToken cancellationToken = default)
+    {
+        lock (_gate)
+        {
+            return Task.FromResult<IReadOnlyList<ReplicaAcknowledgement>>([.. _acknowledgements
+                .GroupBy(a => (a.Replica, a.Collection, a.Scope))
+                .Select(g => g.MaxBy(a => a.At)!)
+                .Where(a => a.At < before)
+                .OrderBy(a => a.At)
+                .Take(limit)]);
         }
     }
 }

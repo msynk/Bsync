@@ -32,11 +32,12 @@ public static partial class Harness
             return account.StorageKey + "/" + hash;
         }
         var owners = (await cache.GetEntryAsync(hash)).Owners.Order().ToArray();
+        var before = (await transfers.GetAsync(hash, BlobTransferDirection.Download))?.State;
         await using (var reader = await cache.OpenReadAsync(hash))
         {
             var status = await packages.PrepareAsync("manual", TimeSpan.FromSeconds(30));
             if (status.Readiness != OfflinePackageReadiness.ReadyFreshnessUnknown || handler.Requests != 1)
-                throw new Exception("Automatic repair failed.");
+                throw new Exception($"Automatic repair failed: {status.Readiness}, {handler.Requests} requests, reader {(reader is null ? "none" : reader.Length)}, job {before}/{(await transfers.GetAsync(hash, BlobTransferDirection.Download))?.State}/{(await transfers.GetAsync(hash, BlobTransferDirection.Download))?.ErrorCode}, repair {(await transfers.GetRepairAsync(hash))?.State}/{(await transfers.GetRepairAsync(hash))?.ErrorCode}.");
             if (reader is not null)
             {
                 var old = new byte[reader.Length]; await reader.ReadExactlyAsync(old);

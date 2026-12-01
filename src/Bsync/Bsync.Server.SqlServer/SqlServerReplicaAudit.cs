@@ -86,6 +86,38 @@ public sealed class SqlServerReplicaAudit : ISyncReplicaAudit
         return results;
     }
 
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<ReplicaAcknowledgement>> GetQuietAsync(DateTimeOffset before, int limit = 100, CancellationToken cancellationToken = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = new SqlCommand(
+            $"""
+            SELECT TOP (@limit) replica, account, collection, scope, [checkpoint], acknowledged_at FROM (
+                SELECT *, ROW_NUMBER() OVER (PARTITION BY replica, collection, scope ORDER BY acknowledged_at DESC, id DESC) AS newest FROM {_table}
+            ) latest
+            WHERE newest = 1 AND acknowledged_at < @before
+            ORDER BY acknowledged_at
+            """,
+            connection);
+        command.Parameters.Add("@limit", SqlDbType.Int).Value = limit;
+        command.Parameters.Add("@before", SqlDbType.DateTimeOffset).Value = before;
+        var results = new List<ReplicaAcknowledgement>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            results.Add(new ReplicaAcknowledgement(
+                reader.GetString(0),
+                reader.IsDBNull(1) ? null : reader.GetString(1),
+                reader.GetString(2),
+                reader.GetString(3),
+                reader.GetString(4),
+                reader.GetDateTimeOffset(5)));
+        }
+
+        return results;
+    }
+
     private async Task<SqlConnection> OpenAsync(CancellationToken cancellationToken)
     {
         var connection = new SqlConnection(_connectionString);

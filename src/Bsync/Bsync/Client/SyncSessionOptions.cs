@@ -57,6 +57,15 @@ public sealed record SyncSessionOptions<TDocument>
     /// </summary>
     public Func<string, CancellationToken, Task<ISyncPeerChannel?>>? OpenPeerChannel { get; init; }
 
+    /// <summary>How often the session refreshes <see cref="SyncStatus.Storage"/> (E3). Default 5 minutes.</summary>
+    public TimeSpan StorageCheckInterval { get; init; } = TimeSpan.FromMinutes(5);
+
+    /// <summary>The used share of the quota at which <see cref="SyncStatus.StorageNearlyFull"/> is set (E3). Default 0.8.</summary>
+    public double StorageWarningFraction { get; init; } = 0.8;
+
+    /// <summary>How often the session asks again for persistent storage after a refusal (E3). Default one hour.</summary>
+    public TimeSpan PersistenceRetryInterval { get; init; } = TimeSpan.FromHours(1);
+
     /// <summary>Time source for delays (tests use a fake). Default <see cref="TimeProvider.System"/>.</summary>
     public TimeProvider TimeProvider { get; init; } = TimeProvider.System;
 

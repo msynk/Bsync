@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using Bsync.Blobs;
 using Bsync.Client;
+using Bsync.Maui;
 using Bsync.Samples.NativeBackground;
 using Bsync.Storage;
 using Bsync.Storage.Sqlite;

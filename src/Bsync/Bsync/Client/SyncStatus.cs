@@ -33,6 +33,16 @@ public sealed record SyncStatus(SyncState State, int Pending, string? Detail, Da
     /// </summary>
     public bool? PersistentStorage { get; init; }
 
+    /// <summary>The platform's latest storage estimate for the replica's origin, if the host provides one (E3).</summary>
+    public StorageEstimate? Storage { get; init; }
+
+    /// <summary>
+    /// Whether <see cref="Storage"/> shows the origin at or above
+    /// <see cref="SyncSessionOptions{TDocument}.StorageWarningFraction"/> of its quota (E3): writes may soon fail and, without
+    /// <see cref="PersistentStorage"/>, the browser may evict the replica. Sync pending changes and free space.
+    /// </summary>
+    public bool StorageNearlyFull { get; init; }
+
     /// <summary>How old the replica's view of the server is at <paramref name="now"/>; <see langword="null"/> if it never pulled.</summary>
     public TimeSpan? Staleness(DateTimeOffset now) => LastPulled is { } pulled ? now - pulled : null;
 

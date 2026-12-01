@@ -33,6 +33,10 @@ public sealed class SqlServerAuthorityConformanceTests(SqlServerFixture fixture)
                     ScopeFingerprint = options.ScopeFingerprint,
                     Readers = options.Readers,
                     PrincipalKey = options.PrincipalKey,
+                    Rules = options.Rules,
+                    CanChangeReaders = options.CanChangeReaders,
+                    MaxDocumentBytes = options.MaxDocumentBytes ?? 4 * 1024 * 1024,
+                    MaxPageBytes = options.MaxPageBytes ?? 16 * 1024 * 1024,
                 },
                 cancellationToken));
     }

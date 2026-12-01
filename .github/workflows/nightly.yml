@@ -29,7 +29,7 @@ jobs:
       - name: Pack with a dated preview suffix
         run: |
           suffix="preview.$(date -u +%Y%m%d).${{ github.run_id }}.${{ github.run_attempt }}"
-          for p in Bsync Bsync.Blazor Bsync.Server.AspNetCore Bsync.Server.PostgreSql Bsync.Server.SqlServer Bsync.Storage.Sqlite; do
+          for p in Bsync Bsync.Attachments Bsync.Offline Bsync.Blazor Bsync.Server.AspNetCore Bsync.Server.EntityFrameworkCore Bsync.Server.PostgreSql Bsync.Server.SqlServer Bsync.Storage.Sqlite; do
             dotnet pack src/Bsync/$p -c Release -o artifacts/packages -p:VersionSuffix=$suffix || exit 1
           done
       - uses: actions/setup-python@v5

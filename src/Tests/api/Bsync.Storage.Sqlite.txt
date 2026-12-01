@@ -1,3 +1,8 @@
+static class Bsync.Storage.Sqlite.SqliteAttachments
+  static System.Threading.Tasks.Task<Bsync.Blobs.Attachments> OpenAsync(System.String directory, Bsync.Client.AccountScope account, System.Net.Http.HttpClient http, Bsync.Blobs.AttachmentOptions options = null, System.Threading.CancellationToken cancellationToken = default)
+static class Bsync.Storage.Sqlite.SqliteClientBuilderExtensions
+  static Bsync.Client.BsyncClientBuilder UseSqlite(Bsync.Client.BsyncClientBuilder builder, System.String directory, System.Func<System.IServiceProvider, System.String, System.Threading.CancellationToken, System.Threading.Tasks.Task<System.Byte[]>> encryptionKey = null, Bsync.Storage.Sqlite.SqliteDurability durability = Full)
+  static System.String FileName(System.String account, System.String collection)
 enum Bsync.Storage.Sqlite.SqliteDurability
   Full = 0
   Normal = 1

@@ -16,4 +16,7 @@ public sealed record SyncCallContext(ClaimsPrincipal Principal, string Scope)
 {
     /// <summary>An unauthenticated caller in the <c>default</c> scope (tests and single-user hosts).</summary>
     public static SyncCallContext Anonymous { get; } = new(new ClaimsPrincipal(new ClaimsIdentity()), "default");
+
+    /// <summary>The membership bucket a rules pull reads (C1); set by the authority, never by callers.</summary>
+    internal string? Bucket { get; init; }
 }

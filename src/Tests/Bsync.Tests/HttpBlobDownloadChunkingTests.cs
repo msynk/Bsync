@@ -106,6 +106,28 @@ public sealed class HttpBlobDownloadChunkingTests : IDisposable
         public Task<IReadOnlyList<string>> ListAsync(CancellationToken cancellationToken = default) => inner.ListAsync(cancellationToken);
     }
 
+    /// <summary>Reports a size for content whose bytes are gone, as a store whose size record outlived its bytes does.</summary>
+    private sealed class StaleSize(IBlobCache inner, long size) : IBlobCache
+    {
+        public async Task<long?> SizeAsync(string sha256, CancellationToken cancellationToken = default) => await inner.SizeAsync(sha256, cancellationToken) ?? size;
+
+        public Task<long> PartialLengthAsync(string sha256, CancellationToken cancellationToken = default) => inner.PartialLengthAsync(sha256, cancellationToken);
+
+        public Task AppendPartialAsync(string sha256, ReadOnlyMemory<byte> bytes, CancellationToken cancellationToken = default) => inner.AppendPartialAsync(sha256, bytes, cancellationToken);
+
+        public Task<bool> CompletePartialAsync(string sha256, CancellationToken cancellationToken = default) => inner.CompletePartialAsync(sha256, cancellationToken);
+
+        public Task DiscardPartialAsync(string sha256, CancellationToken cancellationToken = default) => inner.DiscardPartialAsync(sha256, cancellationToken);
+
+        public Task<Stream?> OpenReadAsync(string sha256, CancellationToken cancellationToken = default) => inner.OpenReadAsync(sha256, cancellationToken);
+
+        public Task<(string Sha256, long Size)> ImportAsync(Stream content, CancellationToken cancellationToken = default) => inner.ImportAsync(content, cancellationToken);
+
+        public Task DeleteAsync(string sha256, CancellationToken cancellationToken = default) => inner.DeleteAsync(sha256, cancellationToken);
+
+        public Task<IReadOnlyList<string>> ListAsync(CancellationToken cancellationToken = default) => inner.ListAsync(cancellationToken);
+    }
+
     private static HttpBlobTransfer Transfer(HttpMessageHandler server, int chunkSize) =>
         new(new HttpClient(server) { BaseAddress = new Uri("http://localhost/") }, new HttpBlobTransferOptions { ChunkSize = chunkSize, DirectUploads = false });
 
@@ -139,5 +161,19 @@ public sealed class HttpBlobDownloadChunkingTests : IDisposable
         var copy = new MemoryStream();
         await read.CopyToAsync(copy);
         Assert.Equal(content, copy.ToArray());
+    }
+
+    [Fact(DisplayName = "B4: content whose size is still recorded but whose bytes are gone is downloaded again")]
+    public async Task RecordedSizeWithoutBytesDownloads()
+    {
+        var content = RandomNumberGenerator.GetBytes(10_000);
+        var sha256 = Convert.ToHexStringLower(SHA256.HashData(content));
+        var cache = new StaleSize(new FileBlobCache(Path.Combine(_root, "cache")), content.Length);
+
+        var received = await Transfer(new Server(content, perRead: 4_096), chunkSize: 32_768).DownloadAsync(cache, sha256, content.Length);
+
+        Assert.Equal(content.Length, received);
+        await using var read = (await cache.OpenReadAsync(sha256))!;
+        Assert.Equal(content.Length, read.Length);
     }
 }

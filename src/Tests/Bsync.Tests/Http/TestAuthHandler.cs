@@ -14,6 +14,9 @@ public sealed class TestAuthHandler(IOptionsMonitor<AuthenticationSchemeOptions>
     public const string UserHeader = "X-Test-User";
     public const string TenantHeader = "X-Test-Tenant";
 
+    /// <summary>Comma-separated <c>project</c> claims (C1 rules conformance).</summary>
+    public const string ProjectsHeader = "X-Test-Projects";
+
     protected override Task<AuthenticateResult> HandleAuthenticateAsync()
     {
         if (!Request.Headers.TryGetValue(UserHeader, out var user))
@@ -25,6 +28,11 @@ public sealed class TestAuthHandler(IOptionsMonitor<AuthenticationSchemeOptions>
         if (Request.Headers.TryGetValue(TenantHeader, out var tenant))
         {
             claims.Add(new Claim("tenant", tenant!));
+        }
+
+        if (Request.Headers.TryGetValue(ProjectsHeader, out var projects))
+        {
+            claims.AddRange(projects.ToString().Split(',', StringSplitOptions.RemoveEmptyEntries).Select(p => new Claim("project", p)));
         }
 
         var principal = new ClaimsPrincipal(new ClaimsIdentity(claims, SchemeName));

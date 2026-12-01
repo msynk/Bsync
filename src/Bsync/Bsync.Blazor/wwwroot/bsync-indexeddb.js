@@ -485,16 +485,20 @@ async function putMeta(db, key, value) {
 }
 
 export async function readMany(handle, collection, ids) {
+  return JSON.stringify(await readRecords(handle, collection, ids));
+}
+
+async function readRecords(handle, collection, ids) {
   const db = await connection(handle);
   const tx = db.transaction(["records", "meta"], "readonly");
   const records = tx.objectStore("records");
   const meta = tx.objectStore("meta");
   const results = await Promise.all(ids.map((id) => request(records.get([collection, id]))));
   const highWater = await request(meta.get([collection, "clockHighWater"]));
-  return JSON.stringify({
+  return {
     records: await unsealAll(handle, collection, results.map(strip)),
     highWater: highWater ? highWater.value : null,
-  });
+  };
 }
 
 // Whether the stored index keys of a collection were built for `signature` (the writer's or reader's declared set).
@@ -507,7 +511,9 @@ async function indexesUsable(meta, collection, signature, writing) {
 }
 
 // writesJson: [{ record, expectedStamp }] for every id in the batch (record null = unchanged).
-// Returns "ok" or "conflict" (a stamp changed; the caller re-reads and retries).
+// Returns JSON (P10): {"outcome":"ok","stamps":[new stamp or null per entry],"dirty":<dirty records after the commit>},
+// or {"outcome":"conflict","records":[current record or null per entry]} when a stamp did not match, so the caller can
+// transform again without another call.
 export async function commit(handle, collection, entriesJson, metaJson, signature) {
   const db = await connection(handle);
   const entries = JSON.parse(entriesJson);
@@ -516,6 +522,8 @@ export async function commit(handle, collection, entriesJson, metaJson, signatur
     if (entry.record) entry.record = await sealRecord(handle, collection, entry.record);
   }
   const metaUpdate = metaJson ? JSON.parse(metaJson) : null;
+  const stamps = entries.map((entry) => (entry.record ? crypto.randomUUID() : null));
+  let dirty = 0;
   // "strict" asks the browser to flush before reporting completion; engines without the option ignore it.
   const tx = db.transaction(["records", "meta"], "readwrite", { durability: "strict" });
   const done = transactionDone(tx);
@@ -551,7 +559,8 @@ export async function commit(handle, collection, entriesJson, metaJson, signatur
       if (outcome === "stale-generation") {
         throw fail("stale-generation", "Another replica session already moved this store to a newer generation.");
       }
-      return outcome;
+      const current = await readRecords(handle, collection, entries.map((entry) => entry.id));
+      return JSON.stringify({ outcome, records: current.records });
     }
 
     // A writer that declares other indexes than the stored keys were built for cannot keep them: mark them unusable.
@@ -560,12 +569,11 @@ export async function commit(handle, collection, entriesJson, metaJson, signatur
       meta.put({ collection, key: "indexes", value: "!" });
     }
 
-    for (const entry of entries) {
+    entries.forEach((entry, i) => {
       if (entry.record) {
-        const stored = decorate(collection, { ...entry.record, stamp: crypto.randomUUID() }, indexed);
-        records.put(stored);
+        records.put(decorate(collection, { ...entry.record, stamp: stamps[i] }, indexed));
       }
-    }
+    });
 
     if (metaUpdate) {
       if (metaUpdate.highWater) {
@@ -585,13 +593,16 @@ export async function commit(handle, collection, entriesJson, metaJson, signatur
         meta.put({ collection, key: "purgeMissing", value: metaUpdate.cursor.purgeMissing });
       }
     }
+
+    // Counted in the same transaction, so the caller needs no separate call for its pending count (P10).
+    dirty = await request(records.index("dirty").count(prefix(collection)));
   } catch (error) {
     try { tx.abort(); } catch { /* already finished */ }
     await done.catch(() => {});
     throw classify(error);
   }
   await done;
-  return "ok";
+  return JSON.stringify({ outcome: "ok", stamps, dirty });
 }
 
 async function collect(index, range, limit, accept) {
@@ -674,6 +685,13 @@ export async function rejected(handle, collection, limit) {
 }
 
 // One bounded page in id order; string keys compare by UTF-16 code units, which is ordinal order.
+// P9: documents are stored as JSON text, so a result is the documents joined into one JSON array and sent as UTF-8
+// bytes: one encoding across the boundary and one parse in .NET, instead of strings embedded in a JSON string.
+const utf8 = new TextEncoder();
+function documents(texts) {
+  return utf8.encode("[" + texts.join(",") + "]");
+}
+
 export async function queryPage(handle, collection, afterId, limit, includeDeleted) {
   const db = await connection(handle);
   const index = db.transaction("records", "readonly").objectStore("records").index(includeDeleted ? "visible" : "live");
@@ -681,7 +699,7 @@ export async function queryPage(handle, collection, afterId, limit, includeDelet
     ? prefix(collection)
     : IDBKeyRange.bound([collection, afterId], [collection, []], true, false);
   const records = await collect(index, range, limit, () => true);
-  return JSON.stringify(await Promise.all(records.map((r) => unseal(keyOf(handle), r.current, `${collection}\u001f${r.id}\u001fcurrent`, strictOf(handle)))));
+  return documents(await Promise.all(records.map((r) => unseal(keyOf(handle), r.current, `${collection}\u001f${r.id}\u001fcurrent`, strictOf(handle)))));
 }
 
 function indexRange(collection, name, lower, lowerOpen, upper, upperOpen, afterKey, afterId, descending) {
@@ -708,9 +726,9 @@ function indexRange(collection, name, lower, lowerOpen, upper, upperOpen, afterK
 export async function queryIndex(handle, collection, signature, name, lower, lowerOpen, upper, upperOpen, afterKey, afterId, descending, limit) {
   const db = await connection(handle);
   const tx = db.transaction(["records", "meta"], "readonly");
-  if (!(await indexesUsable(tx.objectStore("meta"), collection, signature, false))) return "null";
+  if (!(await indexesUsable(tx.objectStore("meta"), collection, signature, false))) return utf8.encode("null");
   const range = indexRange(collection, name, lower, lowerOpen, upper, upperOpen, afterKey, afterId, descending);
-  if (range === null) return "[]";
+  if (range === null) return documents([]);
   const found = [];
   await new Promise((resolve, reject) => {
     const req = tx.objectStore("records").index("ix").openCursor(range, descending ? "prev" : "next");
@@ -725,7 +743,7 @@ export async function queryIndex(handle, collection, signature, name, lower, low
       cursor.continue();
     };
   });
-  return JSON.stringify(await Promise.all(found.map((r) => unseal(keyOf(handle), r.current, `${collection}\u001f${r.id}\u001fcurrent`, strictOf(handle)))));
+  return documents(await Promise.all(found.map((r) => unseal(keyOf(handle), r.current, `${collection}\u001f${r.id}\u001fcurrent`, strictOf(handle)))));
 }
 
 export async function countIndex(handle, collection, signature, name, lower, lowerOpen, upper, upperOpen) {
@@ -804,7 +822,7 @@ export async function query(handle, collection, includeDeleted) {
   const db = await connection(handle);
   const index = db.transaction("records", "readonly").objectStore("records").index(includeDeleted ? "visible" : "live");
   const records = await collect(index, prefix(collection), Number.MAX_SAFE_INTEGER, () => true);
-  return JSON.stringify(await Promise.all(records.map((r) => unseal(keyOf(handle), r.current, `${collection}\u001f${r.id}\u001fcurrent`, strictOf(handle)))));
+  return documents(await Promise.all(records.map((r) => unseal(keyOf(handle), r.current, `${collection}\u001f${r.id}\u001fcurrent`, strictOf(handle)))));
 }
 
 export async function countDirty(handle, collection) {
@@ -867,7 +885,9 @@ let nextWatch = 1;
 
 export function watchLifecycle(dotnetRef) {
   const wake = () => dotnetRef.invokeMethodAsync("Wake").catch(() => { });
-  const onVisibility = () => { if (document.visibilityState === "visible") wake(); };
+  const report = () => dotnetRef.invokeMethodAsync("Visibility", document.visibilityState === "visible").catch(() => { });
+  const onVisibility = () => { report(); if (document.visibilityState === "visible") wake(); };
+  report();
   window.addEventListener("online", wake);
   document.addEventListener("visibilitychange", onVisibility);
   const id = nextWatch++;

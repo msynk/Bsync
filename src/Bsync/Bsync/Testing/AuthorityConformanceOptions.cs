@@ -30,4 +30,16 @@ public sealed class AuthorityConformanceOptions
 
     /// <summary>The caller's principal key for <see cref="Readers"/>.</summary>
     public Func<SyncCallContext, string?>? PrincipalKey { get; init; }
+
+    /// <summary>Declarative sync rules (C1) instead of <see cref="Readers"/> and <see cref="PrincipalKey"/>.</summary>
+    public SyncRules<ConformanceDocument>? Rules { get; init; }
+
+    /// <summary>Largest document accepted on push, in UTF-8 bytes of its JSON (P2); <see langword="null"/> keeps the default.</summary>
+    public int? MaxDocumentBytes { get; init; }
+
+    /// <summary>Most document bytes in one pull page (P2); <see langword="null"/> keeps the default.</summary>
+    public int? MaxPageBytes { get; init; }
+
+    /// <summary>Authorization for writes that change a document's readers (A5).</summary>
+    public Func<SyncCallContext, SyncReaderChange<ConformanceDocument>, bool>? CanChangeReaders { get; init; }
 }

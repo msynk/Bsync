@@ -444,6 +444,107 @@ public static partial class Harness
         return $"{read.Current.Title}|{read.Base?.Title}|{read.Observed?.Title}|{ReferenceEquals(read.Current, read.Base)}";
     }
 
+    /// <summary>
+    /// P10: the interop calls of local writes, as a session makes them (update, then the pending count): a new document,
+    /// an edit of a known one, and an edit after another tab changed the record.
+    /// </summary>
+    [JSInvokable(nameof(LocalWriteCalls))]
+    public static async Task<string> LocalWriteCalls(string database)
+    {
+        var counting = new CountingRuntime(_js);
+        var options = new IndexedDbStoreOptions { DatabaseName = database, Collection = "p10" };
+        var store = await IndexedDbLocalStore<ConformanceDocument>.OpenAsync(counting, options, ConformanceJsonContext.Default.ConformanceDocument);
+        var other = await IndexedDbLocalStore<ConformanceDocument>.OpenAsync(_js, options, ConformanceJsonContext.Default.ConformanceDocument);
+        static RecordUpdate<ConformanceDocument> Write(string title) => new("d1", existing =>
+        {
+            var document = new ConformanceDocument { Id = "d1", Title = title, UpdatedAt = new Bsync.Clocks.HlcTimestamp(5, 0, "n") };
+            return new SyncRecord<ConformanceDocument>(document, existing?.Base, IsDirty: true) { BaseVersion = existing?.BaseVersion };
+        });
+
+        async Task<string> MeasureAsync(string title)
+        {
+            counting.Calls.Clear();
+            await store.UpdateAsync([Write(title)]);
+            var dirty = await store.CountDirtyAsync();
+            return $"{string.Join("+", counting.Calls)}={dirty}";
+        }
+
+        var created = await MeasureAsync("one");
+        var edited = await MeasureAsync("two");
+        await other.UpdateAsync([Write("other tab")]);
+        var afterOtherTab = await MeasureAsync("three");
+        var final = (await other.GetAsync("d1"))!.Current.Title;
+        await store.DisposeAsync();
+        await other.DisposeAsync();
+        return $"{created}|{edited}|{afterOtherTab}|{final}";
+    }
+
+    /// <summary>P9: stores <paramref name="count"/> clean documents of about <paramref name="size"/> bytes, from id <paramref name="from"/>.</summary>
+    [JSInvokable(nameof(ScanSeed))]
+    public static async Task<string> ScanSeed(string database, int from, int count, int size)
+    {
+        await using var store = await IndexedDbLocalStore<ConformanceDocument>.OpenAsync(_js, new IndexedDbStoreOptions { DatabaseName = database, Collection = "p9" }, ConformanceJsonContext.Default.ConformanceDocument);
+        var body = new string('x', size);
+        for (var start = from; start < from + count; start += 1000)
+        {
+            var updates = Enumerable.Range(start, Math.Min(1000, from + count - start)).Select(i =>
+            {
+                var document = new ConformanceDocument { Id = $"d{i:000000}", Title = body, UpdatedAt = new HlcTimestamp(5, 0, "n") };
+                return new RecordUpdate<ConformanceDocument>(document.Id, _ => new SyncRecord<ConformanceDocument>(document, document, IsDirty: false) { BaseVersion = 1 });
+            }).ToList();
+            await store.UpdateAsync(updates);
+        }
+
+        return "ok";
+    }
+
+    /// <summary>P9: times a full scan and a first page of 50 (milliseconds), as "documents|scan|page".</summary>
+    [JSInvokable(nameof(ScanMeasure))]
+    public static async Task<string> ScanMeasure(string database)
+    {
+        await using var store = await IndexedDbLocalStore<ConformanceDocument>.OpenAsync(_js, new IndexedDbStoreOptions { DatabaseName = database, Collection = "p9" }, ConformanceJsonContext.Default.ConformanceDocument);
+        await store.QueryPageAsync(null, 1); // warm the connection
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var all = await store.QueryAsync();
+        var scan = clock.ElapsedMilliseconds;
+        clock.Restart();
+        var page = await store.QueryPageAsync(null, 50);
+        var first = clock.ElapsedMilliseconds;
+        return $"{all.Count}|{scan}|{first}|{page.Count}";
+    }
+
+    /// <summary>Counts the calls made into imported JavaScript modules (P10).</summary>
+    private sealed class CountingRuntime(IJSRuntime inner) : IJSRuntime
+    {
+        public List<string> Calls { get; } = [];
+
+        public async ValueTask<TValue> InvokeAsync<TValue>(string identifier, object?[]? args) =>
+            Wrap(await inner.InvokeAsync<TValue>(identifier, args));
+
+        public async ValueTask<TValue> InvokeAsync<TValue>(string identifier, CancellationToken cancellationToken, object?[]? args) =>
+            Wrap(await inner.InvokeAsync<TValue>(identifier, cancellationToken, args));
+
+        private TValue Wrap<TValue>(TValue value) =>
+            value is IJSObjectReference module ? (TValue)(object)new CountingModule(module, Calls) : value;
+
+        private sealed class CountingModule(IJSObjectReference inner, List<string> calls) : IJSObjectReference
+        {
+            public ValueTask<TValue> InvokeAsync<TValue>(string identifier, object?[]? args)
+            {
+                calls.Add(identifier);
+                return inner.InvokeAsync<TValue>(identifier, args);
+            }
+
+            public ValueTask<TValue> InvokeAsync<TValue>(string identifier, CancellationToken cancellationToken, object?[]? args)
+            {
+                calls.Add(identifier);
+                return inner.InvokeAsync<TValue>(identifier, cancellationToken, args);
+            }
+
+            public ValueTask DisposeAsync() => inner.DisposeAsync();
+        }
+    }
+
     /// <summary>P14: many orchestration calls on one store, then a second store that outlives the first.</summary>
     [JSInvokable(nameof(OrchestrationRoundTrips))]
     public static async Task<string> OrchestrationRoundTrips(string name, int count)

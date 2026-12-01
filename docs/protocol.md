@@ -49,6 +49,9 @@ non-.NET peers participate.
 Document ids and operation ids are strings of 1–256 UTF-16 code units, with no control characters and
 no unpaired surrogates. They are compared ordinally (by UTF-16 code unit). Non-ASCII ids are valid.
 Operation ids MUST be globally unique; replicas SHOULD use 128-bit random or time-ordered UUIDs.
+Document ids are not secret: with read membership, writing to an id that exists but that the caller may not read
+is answered `forbidden`, while an absent id is accepted, so a caller can tell the two apart. Applications that need
+to hide which documents exist SHOULD use unguessable document ids (for example UUIDv7), not names or counters.
 
 ### 2.3 Origin timestamps
 
@@ -174,7 +177,11 @@ For each operation, in request order, the authority MUST:
    otherwise reject with `operation-id-reused` and change nothing.
 3. Reject with `clock-skew` if `document.updatedAt` is more than the configured skew ahead of authority
    time.
-4. Apply application validation and authorization; reject with their error code if refused.
+4. Apply authorization and application validation; reject with their error code if refused. With read
+   membership, a caller that may not read an existing document is rejected with `forbidden` before anything
+   else about the document or the operation is checked, so the answer carries no other information (A5). The
+   reference authorities check, in order: retention horizon, membership, the stored document
+   (`invalid-document`), write authorization, a change of readers, validation.
 5. **Conditional write.** If the document exists and `baseVersion` differs from its current version
    (including `null` against an existing document), return `conflict` with the current state and version.
    Otherwise commit the document with a new version.
@@ -319,6 +326,7 @@ start is an error and is not retried.
 | `reset-required` | request error | Checkpoint unusable; `reason` is `epoch`, `scope-changed` or `expired`. | Reset (section 6.1). |
 | `upgrade-required` | request error | Unsupported protocol or schema version. | Stop syncing; upgrade. |
 | `payload-too-large` | request error | Request over limits. | Use smaller batches. |
+| `payload-too-large` | outcome | The document is larger than the authority accepts (P2). | Park; make the document smaller. |
 | `rate-limited` | request error | Too many requests. | Wait (`Retry-After`). |
 | `unauthorized` | request error | Missing or expired credentials. | Renew credentials. |
 
@@ -360,6 +368,41 @@ start is an error and is not retried.
   a server without it answers `404`, and clients then pull per collection. A batch that names a collection twice, or
   has more parts than the server maps collections, is refused as a whole with `400` `invalid-request`. Servers MAY pull
   a bounded number of parts at a time and stream the parts in request order.
+- **Schema projection (optional).** A server MAY serve clients of an older `Bsync-Schema` by converting documents: it
+  brings documents of push requests up to its current shape (keeping stored members the client does not send) and
+  documents of pull responses and push outcomes down to the client's shape. Such clients see only their shape; batches
+  are not offered to them (`404`), so they send per collection.
+- **Push batches (optional, feature `push-batch`).** The same for pushes: `POST {base}/push` with
+  `{ "collections": { "{collection}": {push request}, ... } }` answered with `{ "results": { "{collection}": { "status": 200,
+  "result": {push response} } | { "status": n, "problem": {problem} } } }`. Each collection's operations are decided
+  exactly as by its own endpoint, with receipts and replays as usual; there is no atomicity across collections, and a
+  lost batch response is recovered by resending the same operations. The same naming and size rules apply.
+- **Sync rules (optional, feature `rules`).** A collection may replicate by server-defined rules instead of whole
+  scopes. A pull request then names a `subscription` (`{ "rule": name, "parameter": value | null }`), the replica's other
+  subscriptions in `also`, and optionally `"leaving": true`. The server authorizes every subscription from the
+  authenticated caller (a parameterized rule asks the application; a caller-bound rule takes its parameter from the
+  caller, and a sent parameter must equal it) and answers an unauthorized one with `403` `forbidden`; unauthorized
+  entries of `also` are ignored. The checkpoint is a position in that subscription's view and is bound to it. A document
+  that leaves the subscription is a removal unless a subscription in `also` still holds it. A leaving pull, from the
+  start, returns no changes and, as removals, the documents of the subscription that no subscription in `also` holds;
+  it requires `removals`. A pull without a subscription returns an empty page. Writes and direct reads require that the
+  caller may hold at least one subscription of the stored document, and a write must leave the document in at least one
+  such subscription (`forbidden` otherwise). Clients keep one checkpoint per subscription; the reference client stores
+  them inside its single checkpoint.
+- **Live page stream (optional, feature `pull-stream`).** A grouped server also accepts `POST {base}/stream` with
+  `{ "collections": { "{collection}": {pull request} | null, ... } }` (same headers, naming and size rules as a batch)
+  and answers `200` `text/event-stream` on one connection for all named collections. For a collection with a request,
+  `event: page` carries `data: { "collection": name, "since": checkpoint, "result": {pull response} }`: the server pulls
+  that request when the stream opens and again after every commit in the caller's scope, each time continuing from the
+  previous page's checkpoint (several pages in a row while `hasMore`, a bounded number before it serves the other
+  collections). `since` is the checkpoint the page was pulled from, so a page answers exactly the pull request that
+  names it. A collection named with `null` gets `event: hint` with its name as data. A part whose pull fails gets
+  `event: problem` with `{ "collection", "status", "problem" }` and hints from then on; the client meets the same answer
+  when it pulls. Keep-alives and stream lifetime are as for hints. Each pull is the collection's own (validation,
+  audit, limits, codes). Clients answer a pull from a delivered page only when the page's request equals theirs;
+  otherwise they pull as usual, and pages they did not use are dropped. Pages are an optimisation of hints: clients
+  keep reconciling on their own (I13), and a server without the feature answers `404`, after which clients use hint
+  streams. Clients of a projected schema are not offered it.
 - **Blobs (optional).** Content named by documents (attachments) is transferred beside the protocol, under its own
   prefix (`{blobs}`, by default `{base}/blobs`), with the same authentication and scope. `{sha256}` is 64 lowercase
   hexadecimal characters; anything else is `400`. Responses are JSON `{ "received": n, "complete": bool }`, plus an

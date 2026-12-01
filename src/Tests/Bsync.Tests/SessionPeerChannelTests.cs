@@ -152,6 +152,43 @@ public sealed class SessionPeerChannelTests : IAsyncLifetime
         Assert.Equal(0, Volatile.Read(ref events));
     }
 
+    [Fact(DisplayName = "E1: when a follower is shown while the lease holder is hidden, the lease moves to the shown session")]
+    public async Task LeaseMovesToTheVisibleSession()
+    {
+        var hidden = Session(TimeSpan.FromSeconds(5));
+        await StartAsync(hidden, SyncState.Synced);
+        var shown = Session(TimeSpan.FromSeconds(5));
+        await StartAsync(shown, SyncState.Follower);
+
+        hidden.ReportVisibility(false);
+        shown.ReportVisibility(true);
+
+        for (var attempt = 0; attempt < 250 && !(shown.Status.State != SyncState.Follower && hidden.Status.State == SyncState.Follower); attempt++)
+        {
+            await Task.Delay(20);
+        }
+
+        Assert.NotEqual(SyncState.Follower, shown.Status.State);
+        Assert.Equal(SyncState.Follower, hidden.Status.State); // and it does not take the lease back while hidden
+        await Task.Delay(300);
+        Assert.Equal(SyncState.Follower, hidden.Status.State);
+    }
+
+    [Fact(DisplayName = "E1: a shown lease holder keeps the lease when another session is shown")]
+    public async Task ShownLeaseHolderKeepsTheLease()
+    {
+        var first = Session(TimeSpan.FromSeconds(5));
+        await StartAsync(first, SyncState.Synced);
+        var second = Session(TimeSpan.FromSeconds(5));
+        await StartAsync(second, SyncState.Follower);
+
+        second.ReportVisibility(true);
+        await Task.Delay(300);
+
+        Assert.Equal(SyncState.Follower, second.Status.State);
+        Assert.NotEqual(SyncState.Follower, first.Status.State);
+    }
+
     [Fact(DisplayName = "E1: a follower's local write makes the lease holder push at once, not at its next interval")]
     public async Task FollowerWriteIsPushedPromptly()
     {

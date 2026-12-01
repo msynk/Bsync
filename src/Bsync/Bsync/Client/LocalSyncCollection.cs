@@ -303,6 +303,14 @@ public sealed class LocalSyncCollection<TDocument> : ISyncCollection<TDocument>
         return new Unsubscriber(() => _session.Changed -= onChanged);
     }
 
+    /// <inheritdoc />
+    public IDisposable Subscribe(Action<SyncChange> onChanged)
+    {
+        ArgumentNullException.ThrowIfNull(onChanged);
+        _session.DocumentsChanged += onChanged;
+        return new Unsubscriber(() => _session.DocumentsChanged -= onChanged);
+    }
+
     private async Task<SyncEngine<TDocument>> EngineAsync(CancellationToken cancellationToken)
     {
         var account = await _resolveAccount(cancellationToken).ConfigureAwait(false);

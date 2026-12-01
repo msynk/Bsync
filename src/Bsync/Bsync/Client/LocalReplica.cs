@@ -17,4 +17,17 @@ public sealed record LocalReplica<TDocument>(ILocalStore<TDocument> Store, strin
     /// <see langword="null"/> when unknown or not applicable. Reported in <see cref="SyncStatus.PersistentStorage"/>.
     /// </summary>
     public bool? PersistentStorage { get; init; }
+
+    /// <summary>
+    /// Reads the platform's storage estimate (E3), reported in <see cref="SyncStatus.Storage"/> at most every
+    /// <see cref="SyncSessionOptions{TDocument}.StorageCheckInterval"/>. Optional; the browser registration sets it.
+    /// </summary>
+    public Func<CancellationToken, Task<StorageEstimate?>>? EstimateStorage { get; init; }
+
+    /// <summary>
+    /// Asks the platform again to protect the replica from eviction (E3). While <see cref="PersistentStorage"/> is
+    /// <see langword="false"/>, the session asks at most every <see cref="SyncSessionOptions{TDocument}.PersistenceRetryInterval"/>,
+    /// because browsers grant it later (for example once the site is installed or used often). Optional.
+    /// </summary>
+    public Func<CancellationToken, Task<bool>>? RequestPersistence { get; init; }
 }

@@ -48,7 +48,8 @@ public sealed class SqlServerAuthorityTests : IAsyncLifetime
     {
         await using var authority = await _database.AuthorityAsync();
         var tenant = new SyncCallContext(new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, "u")], "test")), "tenant-a");
-        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider();
+        // Receipts are aged by the database's clock (P5), so the test's time starts at the real time.
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UtcNow);
         var retention = new SyncRetention(new SyncRetentionOptions { MaxOfflineHorizon = TimeSpan.FromDays(45), TimeProvider = time }, [authority]);
         foreach (var context in new[] { SyncCallContext.Anonymous, tenant })
         {
@@ -245,7 +246,7 @@ public sealed class SqlServerAuthorityTests : IAsyncLifetime
         await _database.ExecuteAsync("""
             DELETE FROM bsync.receipts; DELETE FROM bsync.documents; DELETE FROM bsync.feeds;
             SET IDENTITY_INSERT bsync.feeds ON;
-            INSERT INTO bsync.feeds (feed_id, collection_key, scope_key, collection, scope, sequence, purged_through) SELECT * FROM restored.feeds;
+            INSERT INTO bsync.feeds (feed_id, collection_key, scope_key, collection, scope, sequence, purged_through) SELECT feed_id, collection_key, scope_key, collection, scope, sequence, purged_through FROM restored.feeds;
             SET IDENTITY_INSERT bsync.feeds OFF;
             INSERT INTO bsync.documents SELECT * FROM restored.documents;
             INSERT INTO bsync.receipts SELECT * FROM restored.receipts;
@@ -290,6 +291,151 @@ public sealed class SqlServerAuthorityTests : IAsyncLifetime
 
         var commit = await heard.Task.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal("default", commit.Scope);
+    }
+
+    [Fact(DisplayName = "P3: polling reports only the feeds that changed, and a throwing subscriber starves no other")]
+    public async Task PollingReportsChangedFeedsOnly()
+    {
+        await using var writing = await _database.AuthorityAsync();
+        foreach (var scope in new[] { "quiet-1", "quiet-2", "busy" })
+        {
+            await writing.UpsertAsync(scope, Stamped($"seed-{scope}"));
+        }
+
+        await using var listening = await _database.AuthorityAsync(
+            connectionString: _database.SecondProcessConnectionString,
+            configure: o => new() { ConnectionString = o.ConnectionString, DocumentType = o.DocumentType, Collection = o.Collection, CommitPollInterval = TimeSpan.FromMilliseconds(100) });
+        var heard = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        listening.Committed += _ => throw new InvalidOperationException("a broken subscriber");
+        listening.Committed += commit => heard.Enqueue(commit.Scope);
+        await Task.Delay(400); // let the poller take its first reading
+
+        await writing.UpsertAsync("busy", Stamped("n1"));
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (!heard.Contains("busy"))
+        {
+            Assert.True(DateTime.UtcNow < deadline, "No hint for the changed feed.");
+            await Task.Delay(50);
+        }
+
+        await Task.Delay(300);
+        Assert.DoesNotContain("quiet-1", heard); // unchanged feeds are not announced
+        Assert.DoesNotContain("quiet-2", heard);
+    }
+
+    [Fact(DisplayName = "P2: a document above MaxDocumentBytes is rejected with payload-too-large; a pull page ends at MaxPageBytes with hasMore")]
+    public async Task SizeLimits()
+    {
+        await using var authority = await _database.AuthorityAsync(configure: o => new()
+        {
+            ConnectionString = o.ConnectionString,
+            DocumentType = o.DocumentType,
+            Collection = o.Collection,
+            PhysicalClock = o.PhysicalClock,
+            MaxDocumentBytes = 4_000,
+            MaxPageBytes = 5_000,
+        });
+
+        var outcomes = (await authority.PushAsync(SyncCallContext.Anonymous, new PushRequest<Note>(
+        [
+            new PushOperation<Note>("o1", "big", null, Stamped("big", new string('x', 5_000))),
+            new PushOperation<Note>("o2", "a", null, Stamped("a", new string('x', 3_000))),
+            new PushOperation<Note>("o3", "b", null, Stamped("b", new string('x', 3_000))),
+        ]))).Outcomes;
+        var first = await authority.PullAsync(SyncCallContext.Anonymous, new PullRequest(Checkpoint.Start, 100));
+        var second = await authority.PullAsync(SyncCallContext.Anonymous, new PullRequest(first.Checkpoint, 100));
+
+        Assert.Equal((PushOutcomeKind.Rejected, PushErrorCodes.PayloadTooLarge), (outcomes[0].Kind, outcomes[0].ErrorCode));
+        Assert.Equal([PushOutcomeKind.Accepted, PushOutcomeKind.Accepted], outcomes.Skip(1).Select(o => o.Kind));
+        Assert.Equal(["a"], first.Changes.Select(c => c.Document.Id));
+        Assert.True(first.HasMore);
+        Assert.Equal(["b"], second.Changes.Select(c => c.Document.Id));
+        Assert.False(second.HasMore);
+    }
+
+    [Fact(DisplayName = "P4 C10: retention samples live in the database, so a restarted service purges on schedule; only one instance purges at a time")]
+    public async Task DurableRetention()
+    {
+        await using var authority = await _database.AuthorityAsync();
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UtcNow);
+        SyncRetention Service() => new(new SyncRetentionOptions { MaxOfflineHorizon = TimeSpan.FromDays(45), TimeProvider = time }, [authority]);
+        var writer = Replica(authority, "w");
+        await writer.Engine.WriteAsync(Stamped("gone"));
+        await writer.Engine.SyncAsync();
+        await writer.Engine.DeleteAsync("gone");
+        await writer.Engine.SyncAsync();
+
+        Assert.Equal((0, 0), await Service().RunOnceAsync()); // records the head
+        time.Advance(TimeSpan.FromDays(46));
+
+        await using (var lease = await authority.TryAcquireRetentionLeaseAsync())
+        {
+            Assert.NotNull(lease);
+            Assert.Equal((0, 0), await Service().RunOnceAsync()); // another instance holds the lease: nothing happens
+        }
+
+        Assert.Equal((1, 2), await Service().RunOnceAsync()); // a new service (a restart) still knows the old head
+        Assert.Equal(2, (await authority.PullAsync(SyncCallContext.Anonymous, new PullRequest(Checkpoint.Start, 10))).RetentionHorizon);
+    }
+
+    [Fact(DisplayName = "P5: an accepted receipt keeps no copy of a document stored as submitted; the replay still returns it")]
+    public async Task AcceptedReceiptKeepsNoDocumentCopy()
+    {
+        await using var authority = await _database.AuthorityAsync();
+        var operation = new PushOperation<Note>("o1", "n1", null, Stamped("n1", "plain"));
+
+        await authority.PushAsync(SyncCallContext.Anonymous, new PushRequest<Note>([operation]));
+        var replay = (await authority.PushAsync(SyncCallContext.Anonymous, new PushRequest<Note>([operation]))).Outcomes.Single();
+
+        Assert.Equal(1, await _database.ScalarAsync("SELECT count(*) FROM bsync.receipts WHERE document IS NULL"));
+        Assert.True(replay.IsDuplicate);
+        Assert.Equal("plain", replay.Document!.Title);
+    }
+
+    [Fact(DisplayName = "O1: a push records its lock wait, and a pull how far it left the caller behind the feed head")]
+    public async Task AuthorityMetricsAreRecorded()
+    {
+        var waits = new System.Collections.Concurrent.ConcurrentQueue<double>();
+        var behind = new System.Collections.Concurrent.ConcurrentQueue<long>();
+        using var listener = new System.Diagnostics.Metrics.MeterListener();
+        listener.InstrumentPublished = (instrument, meters) =>
+        {
+            if (instrument.Meter.Name == "Bsync" && instrument.Name is "bsync.authority.push.lock_wait" or "bsync.authority.pull.versions_behind")
+            {
+                meters.EnableMeasurementEvents(instrument);
+            }
+        };
+        listener.SetMeasurementEventCallback<double>((_, value, _, _) => waits.Enqueue(value));
+        listener.SetMeasurementEventCallback<long>((_, value, _, _) => behind.Enqueue(value));
+        listener.Start();
+        await using var authority = await _database.AuthorityAsync();
+        var stamp = new HlcTimestamp(SystemPhysicalClock.Instance.NowMilliseconds(), 0, "n");
+
+        await authority.PushAsync(SyncCallContext.Anonymous, new PushRequest<Note>(
+            [.. Enumerable.Range(0, 3).Select(i => new PushOperation<Note>($"o{i}", $"n{i}", null, new Note { Id = $"n{i}", UpdatedAt = stamp }))]));
+        await authority.PullAsync(SyncCallContext.Anonymous, new PullRequest(Checkpoint.Start, 1));
+
+        Assert.NotEmpty(waits);
+        Assert.Contains(2L, behind); // one of three versions pulled
+    }
+
+    [Fact(DisplayName = "O2: feed states report the head, horizon and kept receipts of every scope")]
+    public async Task FeedStates()
+    {
+        await using var authority = await _database.AuthorityAsync();
+        var stamp = new HlcTimestamp(SystemPhysicalClock.Instance.NowMilliseconds(), 0, "n");
+        var operations = 0;
+        Task Push(string scope, string id, long? baseVersion) => authority.PushAsync(
+            new SyncCallContext(new System.Security.Claims.ClaimsPrincipal(), scope),
+            new PushRequest<Note>([new PushOperation<Note>($"op-{++operations}", id, baseVersion, new Note { Id = id, UpdatedAt = stamp })]));
+        await Push("team-1", "a", null);
+        await Push("team-1", "a", null); // a second create of the same id (another operation) conflicts
+        await Push("team-2", "b", null);
+
+        var states = (await ((ISyncAdministration)authority).GetFeedStatesAsync()).ToDictionary(s => s.Scope);
+
+        Assert.Equal((1L, 1L, 1L, 0L), (states["team-1"].Head, states["team-1"].Accepted, states["team-1"].Conflicts, states["team-1"].Rejections));
+        Assert.Equal((1L, 0L), (states["team-2"].Head, states["team-2"].PurgedThrough));
     }
 
     [Fact(DisplayName = "I17: a database with a newer schema is refused and left untouched")]

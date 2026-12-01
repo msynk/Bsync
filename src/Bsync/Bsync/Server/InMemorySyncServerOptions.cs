@@ -88,6 +88,34 @@ public sealed class InMemorySyncServerOptions<TDocument>
     public Func<SyncCallContext, string?>? PrincipalKey { get; init; }
 
     /// <summary>
+    /// Declarative sync rules (C1) instead of <see cref="Readers"/> and <see cref="PrincipalKey"/>: documents join the
+    /// buckets of their rule values, and replicas pull per subscription.
+    /// </summary>
+    public SyncRules<TDocument>? Rules { get; init; }
+
+    /// <summary>
+    /// Optional authorization for writes that change a document's readers (A5), checked after <see cref="CanWrite"/> when
+    /// <see cref="Readers"/> is set. It receives the readers before the write (empty for a new document) and the readers
+    /// the submitted document would grant; it is not called for deletes or when the readers stay the same. A refused write
+    /// is rejected with <see cref="PushErrorCodes.Forbidden"/>. Without it, every current reader may change the readers,
+    /// including removing other readers.
+    /// </summary>
+    public Func<SyncCallContext, SyncReaderChange<TDocument>, bool>? CanChangeReaders { get; init; }
+
+    /// <summary>
+    /// Largest document accepted on push (P2), measured as the UTF-8 length of <see cref="Fingerprint"/> (the document's
+    /// JSON with <c>DocumentCloner.JsonFingerprint</c>). A larger one is rejected with <c>payload-too-large</c>.
+    /// <see langword="null"/> (the default) means no limit.
+    /// </summary>
+    public int? MaxDocumentBytes { get; init; }
+
+    /// <summary>
+    /// Most document bytes (measured as for <see cref="MaxDocumentBytes"/>) in one pull page (P2); a page ends early, with
+    /// <c>hasMore</c>, once it is reached, and always holds at least one change. <see langword="null"/> means no limit.
+    /// </summary>
+    public int? MaxPageBytes { get; init; }
+
+    /// <summary>
     /// Optional application logic for every write about to be accepted (ADR-014): return a canonical document, a conflict,
     /// a permanent rejection, or <see cref="SyncWriteDecision{TDocument}.RetryLater"/> (no receipt is stored, so the replica
     /// resends the same operation later). This server has no database: the handler gets no connection or transaction,

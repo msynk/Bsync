@@ -113,4 +113,15 @@ public interface ISyncCollection<TDocument>
     /// model's <c>Dispose</c>) to stop receiving calls.
     /// </summary>
     IDisposable Subscribe(Action onChanged);
+
+    /// <summary>
+    /// Calls <paramref name="onChanged"/> with the ids of the documents that changed (D5), so a view can skip a re-query
+    /// that cannot affect it; <see cref="SyncChange.Unknown"/> when they are not known. Status changes are not reported
+    /// here. Dispose the result to stop. The default implementation reports every change as unknown.
+    /// </summary>
+    IDisposable Subscribe(Action<SyncChange> onChanged)
+    {
+        ArgumentNullException.ThrowIfNull(onChanged);
+        return Subscribe(() => onChanged(SyncChange.Unknown));
+    }
 }

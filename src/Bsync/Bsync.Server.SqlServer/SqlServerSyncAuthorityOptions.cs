@@ -60,6 +60,21 @@ public sealed class SqlServerSyncAuthorityOptions<TDocument>
     public Func<SyncCallContext, string?>? PrincipalKey { get; init; }
 
     /// <summary>
+    /// Declarative sync rules (C1) instead of <see cref="Readers"/> and <see cref="PrincipalKey"/>: documents join the
+    /// buckets of their rule values, and replicas pull per subscription.
+    /// </summary>
+    public SyncRules<TDocument>? Rules { get; init; }
+
+    /// <summary>
+    /// Optional authorization for writes that change a document's readers (A5), checked after <see cref="CanWrite"/> when
+    /// <see cref="Readers"/> is set. It receives the readers before the write (empty for a new document) and the readers
+    /// the submitted document would grant; it is not called for deletes or when the readers stay the same. A refused write
+    /// is rejected with <c>forbidden</c>. Without it, every current reader may change the readers, including removing
+    /// other readers. A write handler's canonical document is not checked.
+    /// </summary>
+    public Func<SyncCallContext, SyncReaderChange<TDocument>, bool>? CanChangeReaders { get; init; }
+
+    /// <summary>
     /// Optional application logic that runs in the authority's transaction for every write about to be accepted
     /// (ADR-014). Without one, the submitted document is stored unchanged.
     /// </summary>
@@ -74,4 +89,26 @@ public sealed class SqlServerSyncAuthorityOptions<TDocument>
 
     /// <summary>Command timeout for the authority's statements. Default 30 seconds.</summary>
     public TimeSpan CommandTimeout { get; init; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// How long a push waits for its feed lock before answering <c>unavailable</c> (P1). Default 10 seconds;
+    /// <see cref="TimeSpan.Zero"/> waits without limit (up to <see cref="CommandTimeout"/>). Not applied inside a caller's
+    /// transaction.
+    /// </summary>
+    public TimeSpan LockTimeout { get; init; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// Largest document accepted on push, in UTF-8 bytes of its JSON (P2). A larger one is rejected with
+    /// <c>payload-too-large</c>. Default 4 MiB.
+    /// </summary>
+    public int MaxDocumentBytes { get; init; } = 4 * 1024 * 1024;
+
+    /// <summary>
+    /// Most document bytes (UTF-8 JSON) returned by one pull page (P2); a page ends early, with <c>hasMore</c>, once it is
+    /// reached. A page always holds at least one change. Default 16 MiB.
+    /// </summary>
+    public int MaxPageBytes { get; init; } = 16 * 1024 * 1024;
+
+    /// <summary>Receives warnings, for example when commit polling fails or a commit subscriber throws. Optional.</summary>
+    public Microsoft.Extensions.Logging.ILogger? Logger { get; init; }
 }

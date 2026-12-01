@@ -16,8 +16,16 @@
     <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.12" />
   </ItemGroup>
 
+  <!-- D4: the source generator ships in this package as an analyzer. -->
+  <ItemGroup>
+    <ProjectReference Include="..\Bsync.Generators\Bsync.Generators.csproj" ReferenceOutputAssembly="false" PrivateAssets="all" />
+    <None Include="..\Bsync.Generators\bin\$(Configuration)\netstandard2.0\Bsync.Generators.dll" Pack="true" PackagePath="analyzers/dotnet/cs" Visible="false" />
+  </ItemGroup>
+
   <ItemGroup>
     <InternalsVisibleTo Include="Bsync.Tests" />
+    <InternalsVisibleTo Include="Bsync.Attachments" />
+    <InternalsVisibleTo Include="Bsync.Offline" />
     <InternalsVisibleTo Include="Bsync.Blazor" />
     <InternalsVisibleTo Include="Bsync.Storage.Sqlite" />
     <InternalsVisibleTo Include="Bsync.Server.SqlServer" />

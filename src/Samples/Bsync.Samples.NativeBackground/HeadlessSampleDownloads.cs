@@ -1,3 +1,4 @@
+using Bsync.Maui;
 using Bsync.Blobs;
 using Bsync.Client;
 using Bsync.Storage.Sqlite;

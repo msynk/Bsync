@@ -139,7 +139,8 @@ public static class SyncEndpoints
         SyncEndpointOptions options,
         string prefix,
         bool multiplexedHints,
-        Dictionary<string, BatchPull>? batch = null)
+        Dictionary<string, BatchPull>? batch = null,
+        Dictionary<string, BatchPull>? pushBatch = null)
         where TDocument : class, ISyncEntity
     {
         ArgumentNullException.ThrowIfNull(endpoints);
@@ -162,7 +163,7 @@ public static class SyncEndpoints
             ? async (context, request, cancellationToken) =>
             {
                 var result = await authority.PullAsync(context, request, cancellationToken).ConfigureAwait(false);
-                return result with { Features = [.. result.Features ?? [], SyncFeatures.HintsMultiplex, SyncFeatures.PullBatch] };
+                return result with { Features = [.. result.Features ?? [], SyncFeatures.HintsMultiplex, SyncFeatures.PullBatch, SyncFeatures.PushBatch, SyncFeatures.PullStream] };
             }
             : authority.PullAsync;
         if (options.ReplicaAudit is { } audit)
@@ -215,7 +216,41 @@ public static class SyncEndpoints
         var group = endpoints.MapGroup($"{prefix.Trim('/')}/collections/{collection}");
         var pullSite = new Site(collection, "pull", logger);
         var pushSite = new Site(collection, "push", logger);
-        group.MapPost("pull", (RequestDelegate)(context => ObserveAsync(pullSite, () => HandleAsync(context, pullSite, options, json.PullRequest, json.PullResult, pull, validatePull, null))));
+
+        // C5: older schemas see documents in their shape; pushed documents are brought up to the stored shape, keeping the
+        // stored members the older client does not know.
+        var documentType = json.PullResult.Options.GetTypeInfo(typeof(TDocument));
+        var reader = authority as ISyncDocumentReader<TDocument>;
+        var pullProjection = new Projection(
+            static (_, _, _, _, _) => Task.CompletedTask,
+            static (history, schema, node) => ProjectDocuments(node, "changes", document => history.Down(schema, document)));
+        var pushProjection = new Projection(
+            async (context, history, schema, node, cancellationToken) =>
+            {
+                if (node["operations"] is not System.Text.Json.Nodes.JsonArray operations)
+                {
+                    return;
+                }
+
+                foreach (var item in operations)
+                {
+                    if (item is not System.Text.Json.Nodes.JsonObject operation || operation["document"] is not System.Text.Json.Nodes.JsonObject document)
+                    {
+                        continue;
+                    }
+
+                    System.Text.Json.Nodes.JsonObject? stored = null;
+                    if (reader is not null && operation["documentId"]?.GetValue<string>() is { } id && SyncIds.IsValid(id)
+                        && await reader.GetAsync(context, id, cancellationToken).ConfigureAwait(false) is { } current)
+                    {
+                        stored = JsonSerializer.SerializeToNode(current.Document, documentType) as System.Text.Json.Nodes.JsonObject;
+                    }
+
+                    operation["document"] = history.Up(schema, document, stored);
+                }
+            },
+            static (history, schema, node) => ProjectDocuments(node, "outcomes", document => history.Down(schema, document)));
+        group.MapPost("pull", (RequestDelegate)(context => ObserveAsync(pullSite, () => HandleAsync(context, pullSite, options, json.PullRequest, json.PullResult, pull, validatePull, null, projection: pullProjection))));
         if (batch is not null)
         {
             // The same pull, as one part of a group's batch: same validation, same features and audit, same error codes.
@@ -262,7 +297,59 @@ public static class SyncEndpoints
             });
         }
 
-        group.MapPost("push", (RequestDelegate)(context => ObserveAsync(pushSite, () => HandleAsync(context, pushSite, options, json.PushRequest, json.PushResult, push, validatePush, countOutcomes))));
+        group.MapPost("push", (RequestDelegate)(context => ObserveAsync(pushSite, () => HandleAsync(context, pushSite, options, json.PushRequest, json.PushResult, push, validatePush, countOutcomes, RepeatedFailures.KeyOf, pushProjection))));
+        if (pushBatch is not null)
+        {
+            // C3: the same push, as one part of a group's batch: same validation, outcome counts and error codes.
+            pushBatch[collection] = (context, element, cancellationToken) => ObserveAsync(pushSite, async () =>
+            {
+                PushRequest<TDocument>? request;
+                try
+                {
+                    request = element.Deserialize(json.PushRequest);
+                }
+                catch (JsonException)
+                {
+                    return BatchPart.Problem(pushSite, StatusCodes.Status400BadRequest, SyncErrorCodes.InvalidRequest, "Not a valid push request.");
+                }
+
+                if (request is null || validatePush(request) is { } invalid)
+                {
+                    return request is not null && validatePush(request) == TooMany
+                        ? BatchPart.Problem(pushSite, StatusCodes.Status413PayloadTooLarge, SyncErrorCodes.PayloadTooLarge, "The push carries more operations than this server accepts.")
+                        : BatchPart.Problem(pushSite, StatusCodes.Status400BadRequest, SyncErrorCodes.InvalidRequest, request is null ? "The push request is empty." : validatePush(request)!);
+                }
+
+                try
+                {
+                    var result = await push(context, request, cancellationToken).ConfigureAwait(false);
+                    RepeatedFailures.Succeeded(RepeatedFailures.KeyOf(request));
+                    countOutcomes(result);
+                    pushSite.Count(Ok);
+                    return new BatchPart(StatusCodes.Status200OK, writer => JsonSerializer.Serialize(writer, result, json.PushResult));
+                }
+                catch (SyncProtocolException error)
+                {
+                    return BatchPart.Problem(pushSite, StatusCodes.Status400BadRequest, SyncErrorCodes.InvalidRequest, error.Message);
+                }
+                catch (SyncTransportException error)
+                {
+                    if (error.ErrorCode == SyncErrorCodes.Unavailable)
+                    {
+                        RepeatedFailures.Failed(pushSite, RepeatedFailures.KeyOf(request));
+                    }
+
+                    return BatchPart.Problem(pushSite, StatusFor(error.ErrorCode), error.ErrorCode, error.Message);
+                }
+                catch (Exception error) when (error is not OperationCanceledException)
+                {
+                    ServerLog.AuthorityFailed(pushSite.Logger, collection, "push", error);
+                    RepeatedFailures.Failed(pushSite, RepeatedFailures.KeyOf(request));
+                    return BatchPart.Problem(pushSite, StatusCodes.Status503ServiceUnavailable, SyncErrorCodes.Unavailable, "The server could not process the request; try again later.");
+                }
+            });
+        }
+
         if (authority is ISyncCommitNotifier notifier)
         {
             var hintsSite = new Site(collection, "hints", logger);
@@ -297,7 +384,12 @@ public static class SyncEndpoints
         group.MapGet("hints", (RequestDelegate)(context => MultiplexedHintsAsync(context, site, options, notifiers)));
         var batchSite = new Site("*", "pull-batch", logger);
         var pulls = builder.Pulls;
-        group.MapPost("pull", (RequestDelegate)(context => ObserveAsync(batchSite, () => PullBatchAsync(context, batchSite, options, pulls))));
+        group.MapPost("pull", (RequestDelegate)(context => ObserveAsync(batchSite, () => PullBatchAsync(context, batchSite, options, pulls, "pull"))));
+        var pushBatchSite = new Site("*", "push-batch", logger);
+        var pushes = builder.Pushes;
+        group.MapPost("push", (RequestDelegate)(context => ObserveAsync(pushBatchSite, () => PullBatchAsync(context, pushBatchSite, options, pushes, "push"))));
+        var streamSite = new Site("*", "stream", logger);
+        group.MapPost("stream", (RequestDelegate)(context => PageStreamAsync(context, streamSite, options, pulls, notifiers)));
         return group;
     }
 
@@ -343,7 +435,7 @@ public static class SyncEndpoints
             new System.Threading.Channels.BoundedChannelOptions(1) { FullMode = System.Threading.Channels.BoundedChannelFullMode.DropWrite });
 
         // P3: only commits of this caller's scope reach this stream.
-        var subscription = HintHub.For(notifier).Subscribe(scope, () => signal.Writer.TryWrite(true));
+        var subscription = HintHub.For(notifier).Subscribe(scope, notifier.HintPrincipal(new SyncCallContext(http.User, scope)), () => signal.Writer.TryWrite(true));
         HintSubscribers.Add(1, new KeyValuePair<string, object?>("bsync.collection", site.Collection));
         using var lifetime = StreamLifetime(http, options);
         try
@@ -434,7 +526,7 @@ public static class SyncEndpoints
         }
 
         var subscriptions = requested
-            .Select(collection => HintHub.For(notifiers[collection]).Subscribe(scope, () => Signal(collection)))
+            .Select(collection => HintHub.For(notifiers[collection]).Subscribe(scope, notifiers[collection].HintPrincipal(new SyncCallContext(http.User, scope)), () => Signal(collection)))
             .ToList();
         HintSubscribers.Add(1, new KeyValuePair<string, object?>("bsync.collection", site.Collection));
         using var lifetime = StreamLifetime(http, options);
@@ -516,7 +608,7 @@ public static class SyncEndpoints
             return null;
         }
 
-        if (!headers.TryGetValue("Bsync-Schema", out var schema) || schema.Count != 1 || !options.SupportedSchemas.Contains(schema[0]!))
+        if (!headers.TryGetValue("Bsync-Schema", out var schema) || schema.Count != 1 || !options.Accepts(schema[0]!))
         {
             await ProblemAsync(http, site, StatusCodes.Status400BadRequest, SyncErrorCodes.UpgradeRequired, "The application schema is not supported by this server.");
             return null;
@@ -547,13 +639,19 @@ public static class SyncEndpoints
         JsonTypeInfo<TResponse> responseType,
         Func<SyncCallContext, TRequest, CancellationToken, Task<TResponse>> call,
         Func<TRequest, string?> validate,
-        Action<TResponse>? observe)
+        Action<TResponse>? observe,
+        Func<TRequest, string?>? retryKey = null,
+        Projection? projection = null)
     {
         var scope = await AuthorizeAsync(http, site, options, requireJson: true);
         if (scope is null)
         {
             return;
         }
+
+        // C5: an older client's schema is served through the collection's schema history.
+        var schemaId = http.Request.Headers["Bsync-Schema"].ToString();
+        var history = projection is null ? null : options.ProjectionFor(schemaId);
 
         if (http.Request.ContentLength > options.MaxRequestBodyBytes)
         {
@@ -572,7 +670,20 @@ public static class SyncEndpoints
             // Enforced here as well as by the server feature: chunked bodies have no Content-Length and some
             // hosts do not support IHttpMaxRequestBodySizeFeature.
             await using var body = new LimitedReadStream(http.Request.Body, options.MaxRequestBodyBytes);
-            request = await JsonSerializer.DeserializeAsync(body, requestType, http.RequestAborted);
+            if (history is null)
+            {
+                request = await JsonSerializer.DeserializeAsync(body, requestType, http.RequestAborted);
+            }
+            else
+            {
+                var node = await System.Text.Json.Nodes.JsonNode.ParseAsync(body, cancellationToken: http.RequestAborted);
+                if (node is not null)
+                {
+                    await projection!.Up(new SyncCallContext(http.User, scope), history, schemaId, node, http.RequestAborted);
+                }
+
+                request = node is null ? default : node.Deserialize(requestType);
+            }
         }
         catch (JsonException)
         {
@@ -627,6 +738,11 @@ public static class SyncEndpoints
         }
         catch (SyncTransportException error)
         {
+            if (error.ErrorCode == SyncErrorCodes.Unavailable)
+            {
+                RepeatedFailures.Failed(site, retryKey?.Invoke(request));
+            }
+
             await ProblemAsync(http, site, StatusFor(error.ErrorCode), error.ErrorCode, error.Message, error.RetryAfter);
             return;
         }
@@ -635,16 +751,53 @@ public static class SyncEndpoints
             // A database outage or a bug in the authority: nothing was committed that the client can rely on, so answer
             // with a retryable error and keep the details in the server log only.
             ServerLog.AuthorityFailed(site.Logger, site.Collection, site.Endpoint, error);
+            RepeatedFailures.Failed(site, retryKey?.Invoke(request));
             await ProblemAsync(http, site, StatusCodes.Status503ServiceUnavailable, SyncErrorCodes.Unavailable, "The server could not process the request; try again later.");
             return;
         }
 
+        RepeatedFailures.Succeeded(retryKey?.Invoke(request));
         observe?.Invoke(response);
         site.Count(Ok);
         http.Response.StatusCode = StatusCodes.Status200OK;
         http.Response.Headers.CacheControl = "no-store";
         http.Response.ContentType = "application/json; charset=utf-8";
-        await JsonSerializer.SerializeAsync(http.Response.Body, response, responseType, http.RequestAborted);
+        if (history is null)
+        {
+            await JsonSerializer.SerializeAsync(http.Response.Body, response, responseType, http.RequestAborted);
+            return;
+        }
+
+        var projected = JsonSerializer.SerializeToNode(response, responseType)!;
+        projection!.Down(history, schemaId, projected);
+        await using var writer = new Utf8JsonWriter(http.Response.Body);
+        projected.WriteTo(writer);
+        await writer.FlushAsync(http.RequestAborted);
+    }
+
+    /// <summary>
+    /// C5: how one endpoint's messages are projected for an older schema: <see cref="Up"/> rewrites the documents of a
+    /// request (with access to the stored ones), <see cref="Down"/> the documents of a response.
+    /// </summary>
+    internal sealed record Projection(
+        Func<SyncCallContext, Bsync.Documents.SyncSchemaMigrations, string, System.Text.Json.Nodes.JsonNode, CancellationToken, Task> Up,
+        Action<Bsync.Documents.SyncSchemaMigrations, string, System.Text.Json.Nodes.JsonNode> Down);
+
+    /// <summary>Applies <paramref name="transform"/> to the <c>document</c> of every item of the array <paramref name="items"/>.</summary>
+    private static void ProjectDocuments(System.Text.Json.Nodes.JsonNode root, string items, Func<System.Text.Json.Nodes.JsonObject, System.Text.Json.Nodes.JsonObject> transform)
+    {
+        if (root[items] is not System.Text.Json.Nodes.JsonArray array)
+        {
+            return;
+        }
+
+        foreach (var item in array)
+        {
+            if (item is System.Text.Json.Nodes.JsonObject entry && entry["document"] is System.Text.Json.Nodes.JsonObject document)
+            {
+                entry["document"] = transform(document);
+            }
+        }
     }
 
     /// <summary>
@@ -654,11 +807,18 @@ public static class SyncEndpoints
     /// at a time; one collection's failure does not affect the others. A batch that repeats a name or has more parts than
     /// the group maps is refused with <c>400 invalid-request</c> (A6). Parts are streamed in request order.
     /// </summary>
-    private static async Task PullBatchAsync(HttpContext http, Site site, SyncEndpointOptions options, IReadOnlyDictionary<string, BatchPull> pulls)
+    private static async Task PullBatchAsync(HttpContext http, Site site, SyncEndpointOptions options, IReadOnlyDictionary<string, BatchPull> pulls, string kind)
     {
         var scope = await AuthorizeAsync(http, site, options, requireJson: true);
         if (scope is null)
         {
+            return;
+        }
+
+        if (options.ProjectionFor(http.Request.Headers["Bsync-Schema"].ToString()) is not null)
+        {
+            // C5: a client on an older schema sends per collection, where its documents are projected.
+            http.Response.StatusCode = StatusCodes.Status404NotFound;
             return;
         }
 
@@ -670,7 +830,7 @@ public static class SyncEndpoints
         }
         catch (Exception error) when (error is JsonException or LimitedReadStream.LimitExceededException)
         {
-            await ProblemAsync(http, site, StatusCodes.Status400BadRequest, SyncErrorCodes.InvalidRequest, "The request body is not a valid pull batch.");
+            await ProblemAsync(http, site, StatusCodes.Status400BadRequest, SyncErrorCodes.InvalidRequest, $"The request body is not a valid {kind} batch.");
             return;
         }
 
@@ -678,7 +838,7 @@ public static class SyncEndpoints
         {
             if (!document.RootElement.TryGetProperty("collections", out var requested) || requested.ValueKind != JsonValueKind.Object)
             {
-                await ProblemAsync(http, site, StatusCodes.Status400BadRequest, SyncErrorCodes.InvalidRequest, "The pull batch names no collections.");
+                await ProblemAsync(http, site, StatusCodes.Status400BadRequest, SyncErrorCodes.InvalidRequest, $"The {kind} batch names no collections.");
                 return;
             }
 
@@ -689,13 +849,13 @@ public static class SyncEndpoints
             {
                 if (!seen.Add(entry.Name))
                 {
-                    await ProblemAsync(http, site, StatusCodes.Status400BadRequest, SyncErrorCodes.InvalidRequest, "The pull batch names a collection more than once.");
+                    await ProblemAsync(http, site, StatusCodes.Status400BadRequest, SyncErrorCodes.InvalidRequest, $"The {kind} batch names a collection more than once.");
                     return;
                 }
 
                 if (names.Count == pulls.Count)
                 {
-                    await ProblemAsync(http, site, StatusCodes.Status400BadRequest, SyncErrorCodes.InvalidRequest, "The pull batch has more parts than this group has collections.");
+                    await ProblemAsync(http, site, StatusCodes.Status400BadRequest, SyncErrorCodes.InvalidRequest, $"The {kind} batch has more parts than this group has collections.");
                     return;
                 }
 
@@ -759,6 +919,219 @@ public static class SyncEndpoints
                 // Never leave a pull running past the request (the semaphore is disposed with this scope).
                 await Task.WhenAll(parts.Select(p => p.Part)).ContinueWith(static _ => { }, TaskScheduler.Default);
             }
+        }
+    }
+
+    /// <summary>The most pages one collection sends in a row before the stream serves the others (C2).</summary>
+    internal const int MaxStreamPagesInARow = 16;
+
+    /// <summary>
+    /// <c>POST {prefix}/stream</c> (task C2, feature <c>pull-stream</c>, protocol §8.6): the body names collections as a
+    /// pull batch does (<c>{ "collections": { "name": pullRequest | null } }</c>), and the answer is one Server-Sent Events
+    /// stream. For a collection with a request, <c>event: page</c> carries <c>{ "collection", "since", "result" }</c>: the
+    /// pull of that request, sent on connect and again after every commit in the caller's scope, each continuing from the
+    /// previous page's checkpoint (up to <see cref="MaxStreamPagesInARow"/> pages while <c>hasMore</c>). A collection named
+    /// with <c>null</c> gets <c>event: hint</c> (its name) instead. A part that fails gets <c>event: problem</c>
+    /// (<c>{ "collection", "status", "problem" }</c>) and hints from then on. Each collection's pull is exactly its own
+    /// endpoint's (validation, audit, metrics, error codes).
+    /// </summary>
+    private static async Task PageStreamAsync(HttpContext http, Site site, SyncEndpointOptions options, IReadOnlyDictionary<string, BatchPull> pulls, IReadOnlyDictionary<string, ISyncCommitNotifier> notifiers)
+    {
+        var scope = await AuthorizeAsync(http, site, options, requireJson: true);
+        if (scope is null)
+        {
+            return;
+        }
+
+        if (options.ProjectionFor(http.Request.Headers["Bsync-Schema"].ToString()) is not null)
+        {
+            // C5: a client on an older schema pulls per collection, where its documents are projected.
+            http.Response.StatusCode = StatusCodes.Status404NotFound;
+            return;
+        }
+
+        // Each collection's next request (null: hints only), in request order.
+        var requests = new List<(string Name, System.Text.Json.Nodes.JsonObject? Request)>();
+        try
+        {
+            await using var body = new LimitedReadStream(http.Request.Body, options.MaxRequestBodyBytes);
+            var root = await System.Text.Json.Nodes.JsonNode.ParseAsync(body, cancellationToken: http.RequestAborted);
+            if (root?["collections"] is not System.Text.Json.Nodes.JsonObject requested)
+            {
+                await ProblemAsync(http, site, StatusCodes.Status400BadRequest, SyncErrorCodes.InvalidRequest, "The stream request names no collections.");
+                return;
+            }
+
+            // A6: names are known and no more than the group maps (JsonObject already refuses duplicates).
+            foreach (var (name, request) in requested)
+            {
+                if (!pulls.ContainsKey(name) || requests.Count == pulls.Count || request is not (null or System.Text.Json.Nodes.JsonObject))
+                {
+                    await ProblemAsync(http, site, StatusCodes.Status400BadRequest, SyncErrorCodes.InvalidRequest, $"The stream request names '{name}' badly.");
+                    return;
+                }
+
+                requests.Add((name, (System.Text.Json.Nodes.JsonObject?)request?.DeepClone()));
+            }
+        }
+        catch (Exception error) when (error is JsonException or ArgumentException or InvalidOperationException or LimitedReadStream.LimitExceededException)
+        {
+            await ProblemAsync(http, site, StatusCodes.Status400BadRequest, SyncErrorCodes.InvalidRequest, "The request body is not a valid stream request.");
+            return;
+        }
+
+        site.Count(Ok);
+
+        // P3: a bounded wake-up plus the set of collections due, as the multiplexed hint stream.
+        var wake = System.Threading.Channels.Channel.CreateBounded<bool>(
+            new System.Threading.Channels.BoundedChannelOptions(1) { FullMode = System.Threading.Channels.BoundedChannelFullMode.DropWrite });
+        var due = new HashSet<string>(StringComparer.Ordinal);
+        void Signal(string collection)
+        {
+            lock (due)
+            {
+                due.Add(collection);
+            }
+
+            wake.Writer.TryWrite(true);
+        }
+
+        var context = new SyncCallContext(http.User, scope);
+        var subscriptions = requests
+            .Where(r => notifiers.ContainsKey(r.Name))
+            .Select(r => HintHub.For(notifiers[r.Name]).Subscribe(scope, notifiers[r.Name].HintPrincipal(context), () => Signal(r.Name)))
+            .ToList();
+        HintSubscribers.Add(1, new KeyValuePair<string, object?>("bsync.collection", site.Collection));
+        using var lifetime = StreamLifetime(http, options);
+        try
+        {
+            http.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
+            http.Response.StatusCode = StatusCodes.Status200OK;
+            http.Response.ContentType = "text/event-stream";
+            http.Response.Headers.CacheControl = "no-store";
+            foreach (var (name, _) in requests)
+            {
+                Signal(name);
+            }
+
+            var aborted = lifetime.Token;
+            var buffer = new System.Buffers.ArrayBufferWriter<byte>();
+            while (!aborted.IsCancellationRequested)
+            {
+                using var keepAlive = CancellationTokenSource.CreateLinkedTokenSource(aborted);
+                keepAlive.CancelAfter(HintKeepAlive);
+                List<string> ready;
+                try
+                {
+                    await wake.Reader.ReadAsync(keepAlive.Token);
+                    lock (due)
+                    {
+                        ready = [.. due];
+                        due.Clear();
+                    }
+                }
+                catch (OperationCanceledException) when (!aborted.IsCancellationRequested)
+                {
+                    await http.Response.WriteAsync(": keep-alive\n\n", aborted);
+                    await http.Response.Body.FlushAsync(aborted);
+                    continue;
+                }
+
+                for (var i = 0; i < requests.Count; i++)
+                {
+                    var (name, request) = requests[i];
+                    if (!ready.Contains(name))
+                    {
+                        continue;
+                    }
+
+                    if (request is null)
+                    {
+                        await http.Response.WriteAsync($"event: hint\ndata: {name}\n\n", aborted);
+                        continue;
+                    }
+
+                    for (var pages = 0; pages < MaxStreamPagesInARow; pages++)
+                    {
+                        var since = request["checkpoint"]?.DeepClone();
+                        BatchPart part;
+                        using (var pullRequest = JsonDocument.Parse(request.ToJsonString()))
+                        {
+                            part = await pulls[name](context, pullRequest.RootElement, aborted);
+                        }
+
+                        buffer.ResetWrittenCount();
+                        await using (var writer = new Utf8JsonWriter(buffer))
+                        {
+                            writer.WriteStartObject();
+                            writer.WriteString("collection", name);
+                            if (part.Status == StatusCodes.Status200OK)
+                            {
+                                writer.WritePropertyName("since");
+                                if (since is null)
+                                {
+                                    writer.WriteNullValue();
+                                }
+                                else
+                                {
+                                    since.WriteTo(writer);
+                                }
+
+                                writer.WritePropertyName("result");
+                            }
+                            else
+                            {
+                                writer.WriteNumber("status", part.Status);
+                                writer.WritePropertyName("problem");
+                            }
+
+                            part.Write(writer);
+                            writer.WriteEndObject();
+                        }
+
+                        await http.Response.WriteAsync(part.Status == StatusCodes.Status200OK ? "event: page\ndata: " : "event: problem\ndata: ", aborted);
+                        await http.Response.Body.WriteAsync(buffer.WrittenMemory, aborted);
+                        await http.Response.WriteAsync("\n\n", aborted);
+                        if (part.Status != StatusCodes.Status200OK)
+                        {
+                            // The client pulls this collection itself and meets the same answer; it gets hints from now on.
+                            requests[i] = (name, null);
+                            break;
+                        }
+
+                        // Continue from the page's checkpoint: read back only the two members the chain needs.
+                        var reader = new Utf8JsonReader(buffer.WrittenSpan);
+                        using var page = JsonDocument.ParseValue(ref reader);
+                        var result = page.RootElement.GetProperty("result");
+                        request["checkpoint"] = System.Text.Json.Nodes.JsonNode.Parse(result.GetProperty("checkpoint").GetRawText());
+                        if (!result.GetProperty("hasMore").GetBoolean())
+                        {
+                            break;
+                        }
+
+                        if (pages == MaxStreamPagesInARow - 1)
+                        {
+                            // Serve the other collections first; this one goes on at the next wake-up.
+                            Signal(name);
+                        }
+                    }
+                }
+
+                await http.Response.Body.FlushAsync(aborted);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // The client disconnected, or the stream reached its lifetime and the client reconnects.
+        }
+        finally
+        {
+            foreach (var subscription in subscriptions)
+            {
+                subscription.Dispose();
+            }
+
+            HintSubscribers.Add(-1, new KeyValuePair<string, object?>("bsync.collection", site.Collection));
         }
     }
 

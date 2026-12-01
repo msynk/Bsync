@@ -16,6 +16,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\Bsync\Bsync\Bsync.csproj" />
+    <ProjectReference Include="..\..\Bsync\Bsync.Offline\Bsync.Offline.csproj" />
     <ProjectReference Include="..\..\Bsync\Bsync.Blazor\Bsync.Blazor.csproj" />
   </ItemGroup>
 

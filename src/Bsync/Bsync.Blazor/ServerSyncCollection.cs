@@ -21,9 +21,9 @@ namespace Bsync.Blazor;
 /// <para>
 /// A query in the default order (by id, no <see cref="SyncQuery{TDocument}.Order"/> or index) reads the authority's
 /// list page by page and stops once it has the requested documents, and counts stream through the pages without keeping
-/// them (P15). A query with its own order or an index range must sort the whole scope: it reads up to
-/// <see cref="ScanLimit"/> documents and throws <see cref="NotSupportedException"/> beyond it, rather than returning a
-/// silently truncated result.
+/// them (P15). A query with its own order or an index range streams through the scope once and keeps only the best
+/// <see cref="SyncQuery{TDocument}.Skip"/> + <see cref="SyncQuery{TDocument}.Limit"/> documents, so its memory is bounded
+/// whatever the scope's size; its time still grows with the scope, because the authority keeps no index of its own.
 /// </para>
 /// <para>
 /// Change notifications are coalesced: a burst of commits in the caller's scope raises one notification, after
@@ -34,7 +34,8 @@ namespace Bsync.Blazor;
 public sealed class ServerSyncCollection<TDocument> : ISyncCollection<TDocument>, IDisposable
     where TDocument : class, ISyncEntity
 {
-    /// <summary>The largest collection a query will scan.</summary>
+    /// <summary>The largest collection a query used to scan; no longer enforced (P15).</summary>
+    [Obsolete("No longer enforced: ordered and indexed queries keep only Skip + Limit documents in memory (P15).")]
     public const int ScanLimit = 10_000;
 
     private readonly ISyncAuthority<TDocument> _authority;
@@ -44,7 +45,9 @@ public sealed class ServerSyncCollection<TDocument> : ISyncCollection<TDocument>
     private readonly Func<TDocument, TDocument> _clone;
     private readonly ISyncCommitNotifier? _notifier;
     private readonly ConcurrentDictionary<string, long> _versions = new(StringComparer.Ordinal);
-    private readonly List<Action> _subscribers = [];
+    private readonly List<Action<SyncChange>> _subscribers = [];
+    private readonly HashSet<string> _burst = new(StringComparer.Ordinal);
+    private bool _burstUnknown;
     private string? _scope;
     private int _notificationPending;
 
@@ -118,7 +121,7 @@ public sealed class ServerSyncCollection<TDocument> : ISyncCollection<TDocument>
         query ??= new SyncQuery<TDocument>();
         if (query is not { Order: null, Index: null })
         {
-            return query.Apply(await ReadAllAsync(cancellationToken).ConfigureAwait(false));
+            return await TopAsync(query, cancellationToken).ConfigureAwait(false);
         }
 
         // P15: id order is the authority's list order, so read pages only until the requested documents are found.
@@ -189,34 +192,49 @@ public sealed class ServerSyncCollection<TDocument> : ISyncCollection<TDocument>
         }
     }
 
-    private async Task<List<TDocument>> ReadAllAsync(CancellationToken cancellationToken)
+    /// <summary>
+    /// P15: one pass over the scope that keeps the best <c>Skip + Limit</c> matches in a heap ordered worst-first, so
+    /// memory is bounded by the page, not the scope. Ties in a custom order break by id, so pages are stable.
+    /// </summary>
+    private async Task<IReadOnlyList<TDocument>> TopAsync(SyncQuery<TDocument> query, CancellationToken cancellationToken)
     {
-        var context = await ContextAsync(cancellationToken).ConfigureAwait(false);
-        var documents = new List<TDocument>();
-        string? after = null;
-        while (true)
+        Queries.Validate(query);
+        var keep = query.Skip + query.Limit;
+        Comparison<(Storage.SyncIndexCursor? Cursor, TDocument Document)> order = query.Index is { } index
+            ? (a, b) => index.Compare(a.Cursor!.Value, b.Cursor!.Value)
+            : query.Order is { } custom
+                ? (a, b) => custom(a.Document, b.Document) is var result && result != 0 ? result : string.CompareOrdinal(a.Document.Id, b.Document.Id)
+                : (a, b) => string.CompareOrdinal(a.Document.Id, b.Document.Id);
+
+        // A max-heap: the root is the worst document kept, replaced when a better one arrives.
+        var heap = new PriorityQueue<(Storage.SyncIndexCursor? Cursor, TDocument Document), (Storage.SyncIndexCursor? Cursor, TDocument Document)>(
+            keep + 1, Comparer<(Storage.SyncIndexCursor? Cursor, TDocument Document)>.Create((a, b) => order(b, a)));
+        await foreach (var document in WalkAsync(cancellationToken).ConfigureAwait(false))
         {
-            var page = await _reader.ListAsync(context, 500, after, cancellationToken).ConfigureAwait(false);
-            foreach (var stored in page)
+            if (!query.Matches(document))
             {
-                _versions[stored.Document.Id] = stored.Version;
-                documents.Add(stored.Document);
+                continue;
             }
 
-            if (page.Count == 0)
+            var entry = (query.Index is { } range ? Storage.LocalStoreIndexing.CursorOf(range, document) : (Storage.SyncIndexCursor?)null, document);
+            if (heap.Count < keep)
             {
-                break;
+                heap.Enqueue(entry, entry);
             }
-
-            if (documents.Count > ScanLimit)
+            else if (order(entry, heap.Peek()) < 0)
             {
-                throw new NotSupportedException($"The collection has more than {ScanLimit} documents; use a database-backed query for it.");
+                heap.DequeueEnqueue(entry, entry);
             }
-
-            after = page[^1].Document.Id;
         }
 
-        return documents;
+        var best = new List<(Storage.SyncIndexCursor? Cursor, TDocument Document)>(heap.Count);
+        while (heap.TryDequeue(out var entry, out _))
+        {
+            best.Add(entry);
+        }
+
+        best.Reverse(); // dequeued worst-first
+        return [.. best.Skip(query.Skip).Select(e => e.Document)];
     }
 
     /// <inheritdoc />
@@ -314,6 +332,14 @@ public sealed class ServerSyncCollection<TDocument> : ISyncCollection<TDocument>
     public IDisposable Subscribe(Action onChanged)
     {
         ArgumentNullException.ThrowIfNull(onChanged);
+        return Subscribe(_ => onChanged());
+    }
+
+    /// <inheritdoc />
+    /// <remarks>Ids come from the authority's commits in the caller's scope, gathered over one notification burst.</remarks>
+    public IDisposable Subscribe(Action<SyncChange> onChanged)
+    {
+        ArgumentNullException.ThrowIfNull(onChanged);
         lock (_subscribers)
         {
             _subscribers.Add(onChanged);
@@ -394,6 +420,19 @@ public sealed class ServerSyncCollection<TDocument> : ISyncCollection<TDocument>
             return;
         }
 
+        // D5: the burst's ids; a commit without ids (another process, a publisher) makes the whole burst unknown.
+        lock (_subscribers)
+        {
+            if (commit.Ids.Count == 0)
+            {
+                _burstUnknown = true;
+            }
+            else
+            {
+                _burst.UnionWith(commit.Ids);
+            }
+        }
+
         // P15: one notification per burst, delivered off the committing thread (which serves another user's write).
         if (Interlocked.Exchange(ref _notificationPending, 1) == 0)
         {
@@ -414,17 +453,21 @@ public sealed class ServerSyncCollection<TDocument> : ISyncCollection<TDocument>
 
         // Cleared before notifying: a commit from now on schedules another notification, so none is lost.
         Volatile.Write(ref _notificationPending, 0);
-        Action[] subscribers;
+        Action<SyncChange>[] subscribers;
+        SyncChange change;
         lock (_subscribers)
         {
             subscribers = [.. _subscribers];
+            change = _burstUnknown || _burst.Count == 0 ? SyncChange.Unknown : new SyncChange(SyncChangeKind.Remote, [.. _burst]);
+            _burst.Clear();
+            _burstUnknown = false;
         }
 
         foreach (var subscriber in subscribers)
         {
             try
             {
-                subscriber();
+                subscriber(change);
             }
             catch
             {

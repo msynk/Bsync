@@ -54,55 +54,97 @@ public static class IndexedDbSyncServiceCollectionExtensions
         return services.AddLocalSyncCollection<TDocument>(
             sp =>
             {
-                var js = sp.GetRequiredService<IJSRuntime>();
-                var options = new SyncSessionOptions<TDocument>
+                var options = BrowserOptions(sp, collection, documentType, declared, encryptionKey, new SyncSessionOptions<TDocument>
                 {
-                    Host = "browser",
                     Cloner = DocumentCloner.Json(documentType),
                     CreateTransport = account => transport(sp, account),
-                    OpenReplica = async (account, cancellationToken) =>
-                    {
-                        var key = encryptionKey is null ? null : await encryptionKey(sp, account, cancellationToken).ConfigureAwait(false);
-                        var store = await IndexedDbLocalStore<TDocument>.OpenAsync(
-                            js,
-                            new IndexedDbStoreOptions { DatabaseName = $"bsync-{account}", Collection = collection, EncryptionKey = key },
-                            documentType,
-                            declared,
-                            cancellationToken).ConfigureAwait(false);
-                        var identity = await store.GetReplicaIdentityAsync(cancellationToken).ConfigureAwait(false);
-
-                        // Ask the browser not to evict the replica under storage pressure; the answer is reported in
-                        // SyncStatus.PersistentStorage (task G3). Browsers may refuse, grant only to installed apps, or
-                        // ask the user (Firefox): opening never waits for a person, so an unanswered request is "unknown".
-                        bool? persistent;
-                        try
-                        {
-                            persistent = await store.RequestPersistenceAsync(cancellationToken).WaitAsync(TimeSpan.FromSeconds(2), cancellationToken).ConfigureAwait(false);
-                        }
-                        catch (Exception error) when (error is TimeoutException or LocalStoreUnavailableException)
-                        {
-                            persistent = null;
-                        }
-
-                        return new LocalReplica<TDocument>(store, identity.Incarnation) { PersistentStorage = persistent };
-                    },
-
-                    // Sign-out on a shared device: removes the account's database (every collection in it).
-                    DeleteReplica = (account, cancellationToken) => IndexedDbLocalStore<TDocument>.DeleteDatabaseAsync(js, $"bsync-{account}", cancellationToken),
-                    AcquireLease = async (account, cancellationToken) =>
-                        await IndexedDbReplicaLease.TryAcquireAsync(js, $"bsync-{account}-{collection}", cancellationToken).ConfigureAwait(false),
-
-                    // Tabs sharing the replica announce their changes and ask the lease holder to push (E1).
-                    OpenPeerChannel = async (account, cancellationToken) =>
-                        await BrowserPeerChannel.OpenAsync(js, $"bsync-{account}-{collection}", cancellationToken).ConfigureAwait(false),
-
-                    // Sync when the network returns or the tab is shown again, and on server hints when offered.
-                    AttachLifecycle = async (session, _, cancellationToken) =>
-                        await BrowserLifecycleWatcher.StartAsync(js, session.RequestSync, cancellationToken).ConfigureAwait(false),
-                    LiveHints = true,
-                };
+                    OpenReplica = static (_, _) => throw new InvalidOperationException(),
+                });
                 return configure is null ? options : configure(options);
             },
             resolveAccount);
+    }
+
+    /// <summary>
+    /// Keeps the replicas of <see cref="BsyncClientServiceCollectionExtensions.AddBsync"/> in IndexedDB (D2): one database
+    /// per account, a Web Locks lease per collection so one tab replicates, a peer channel between tabs, and wake-ups on
+    /// network and visibility changes. <paramref name="encryptionKey"/> as for <see cref="AddBrowserSyncCollection{TDocument}"/>.
+    /// </summary>
+    public static BsyncClientBuilder UseIndexedDb(this BsyncClientBuilder builder, Func<IServiceProvider, string, CancellationToken, Task<byte[]?>>? encryptionKey = null)
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        return builder.UseStorage(new IndexedDbClientStorage(encryptionKey));
+    }
+
+    private sealed class IndexedDbClientStorage(Func<IServiceProvider, string, CancellationToken, Task<byte[]?>>? encryptionKey) : IBsyncClientStorage
+    {
+        public SyncSessionOptions<TDocument> Configure<TDocument>(IServiceProvider services, BsyncCollection<TDocument> collection, SyncSessionOptions<TDocument> options)
+            where TDocument : class, ISyncEntity =>
+            BrowserOptions(services, collection.Name, collection.DocumentType, collection.Indexes, encryptionKey, options);
+    }
+
+    /// <summary>The browser's part of a session: replica, deletion, lease, peer channel and lifecycle.</summary>
+    private static SyncSessionOptions<TDocument> BrowserOptions<TDocument>(
+        IServiceProvider sp,
+        string collection,
+        JsonTypeInfo<TDocument> documentType,
+        IReadOnlyList<SyncIndex<TDocument>> declared,
+        Func<IServiceProvider, string, CancellationToken, Task<byte[]?>>? encryptionKey,
+        SyncSessionOptions<TDocument> options)
+        where TDocument : class, ISyncEntity
+    {
+        var js = sp.GetRequiredService<IJSRuntime>();
+        return options with
+        {
+            Host = "browser",
+            OpenReplica = async (account, cancellationToken) =>
+            {
+                var key = encryptionKey is null ? null : await encryptionKey(sp, account, cancellationToken).ConfigureAwait(false);
+                var store = await IndexedDbLocalStore<TDocument>.OpenAsync(
+                    js,
+                    new IndexedDbStoreOptions { DatabaseName = $"bsync-{account}", Collection = collection, EncryptionKey = key },
+                    documentType,
+                    declared,
+                    cancellationToken).ConfigureAwait(false);
+                var identity = await store.GetReplicaIdentityAsync(cancellationToken).ConfigureAwait(false);
+
+                // Ask the browser not to evict the replica under storage pressure; the answer is reported in
+                // SyncStatus.PersistentStorage (task G3). Browsers may refuse, grant only to installed apps, or
+                // ask the user (Firefox): opening never waits for a person, so an unanswered request is "unknown".
+                bool? persistent;
+                try
+                {
+                    persistent = await store.RequestPersistenceAsync(cancellationToken).WaitAsync(TimeSpan.FromSeconds(2), cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception error) when (error is TimeoutException or LocalStoreUnavailableException)
+                {
+                    persistent = null;
+                }
+
+                return new LocalReplica<TDocument>(store, identity.Incarnation)
+                {
+                    PersistentStorage = persistent,
+
+                    // E3: storage pressure in SyncStatus, and another request for persistence later after a refusal.
+                    EstimateStorage = store.EstimateStorageAsync,
+                    RequestPersistence = async ct => await store.RequestPersistenceAsync(ct).WaitAsync(TimeSpan.FromSeconds(2), ct).ConfigureAwait(false),
+                };
+            },
+
+            // Sign-out on a shared device: removes the account's database (every collection in it).
+            DeleteReplica = (account, cancellationToken) => IndexedDbLocalStore<TDocument>.DeleteDatabaseAsync(js, $"bsync-{account}", cancellationToken),
+            AcquireLease = async (account, cancellationToken) =>
+                await IndexedDbReplicaLease.TryAcquireAsync(js, $"bsync-{account}-{collection}", cancellationToken).ConfigureAwait(false),
+
+            // Tabs sharing the replica announce their changes and ask the lease holder to push (E1).
+            OpenPeerChannel = async (account, cancellationToken) =>
+                await BrowserPeerChannel.OpenAsync(js, $"bsync-{account}-{collection}", cancellationToken).ConfigureAwait(false),
+
+            // Sync when the network returns or the tab is shown again, and on server hints when offered.
+            // E1: visibility changes let a shown tab take the replication lease from a hidden, throttled one.
+            AttachLifecycle = async (session, _, cancellationToken) =>
+                await BrowserLifecycleWatcher.StartAsync(js, session.RequestSync, session.ReportVisibility, cancellationToken).ConfigureAwait(false),
+            LiveHints = true,
+        };
     }
 }

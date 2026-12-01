@@ -168,7 +168,7 @@ public static class AuthorityConformance
             Check.Sequence(["a", "c"], (await PullAll(client)).Select(c => c.Document.Id).Order(StringComparer.Ordinal));
         }),
 
-        new("Authority A4: a write that removes the caller's own read access is accepted without the document when the replica understands removals", AuthorityCapabilities.None, async driver =>
+        new("Authority A4: a write that removes the caller's own read access is accepted without the document when the replica understands removals", AuthorityCapabilities.Membership, async driver =>
         {
             await using var authority = await CreateAsync(driver, membership: true);
             var alice = authority.Connect(User("alice"));
@@ -183,6 +183,103 @@ public static class AuthorityConformance
             Check.True(handedAway.Version > created.Version);
             Check.Equal((PushOutcomeKind.Rejected, PushErrorCodes.Forbidden), (oldReplica.Kind, oldReplica.ErrorCode)); // no feature: as before
             Check.Equal("x|bob", (await authority.Connect(User("bob")).PullAsync(new PullRequest(Checkpoint.Start, 10))).Changes.Single(c => c.Document.Id == "doc").Document.Title);
+        }),
+
+        new("Authority A5: every write to an existing document the caller may not read is answered forbidden alone, whatever its base, content or hooks", AuthorityCapabilities.Membership, async driver =>
+        {
+            await using var authority = await CreateAsync(
+                driver,
+                validator: (_, op, _) => op.Document.Title.StartsWith("bad", StringComparison.Ordinal) ? "invalid"
+                    : op.Document.Title.StartsWith("boom", StringComparison.Ordinal) ? throw new InvalidOperationException("validator bug")
+                    : null,
+                membership: true);
+            var created = (await Push(authority.Connect(User("alice")), Op("o1", "doc", null, "x|alice")))[0];
+            var mallory = authority.Connect(User("mallory"));
+
+            var outcomes = new List<PushOutcome<ConformanceDocument>>();
+            foreach (var operation in new[]
+            {
+                Op("m1", "doc", null, "y|mallory"), // create over an existing id
+                Op("m2", "doc", created.Version, "y|mallory"), // the right base
+                Op("m3", "doc", created.Version + 7, "y|mallory"), // a wrong base: no conflict, no version
+                Op("m4", "doc", created.Version, "bad|mallory"), // the validator would refuse it
+                Op("m5", "doc", created.Version, "boom|mallory"), // the validator would throw
+                Op("m6", "doc", created.Version, "z|!"), // the readers callback would throw
+            })
+            {
+                outcomes.Add((await Push(mallory, operation))[0]);
+            }
+
+            foreach (var outcome in outcomes)
+            {
+                Check.Equal((PushOutcomeKind.Rejected, PushErrorCodes.Forbidden, (string?)null), (outcome.Kind, outcome.ErrorCode, outcome.Message));
+                Check.Null(outcome.Document);
+            }
+
+            var page = await authority.Connect(User("alice")).PullAsync(new PullRequest(Checkpoint.Start, 10));
+            Check.Equal(("x|alice", created.Version), (page.Changes.Single().Document.Title, page.Changes.Single().Version));
+        }),
+
+        new("Authority A5: CanChangeReaders sees the readers before and after a write and may refuse the change; a write that keeps them is not asked", AuthorityCapabilities.Membership, async driver =>
+        {
+            var asked = new List<(string Caller, string? Current, string Previous, string Proposed)>();
+            await using var authority = await CreateAsync(driver, membership: true, canChangeReaders: (caller, change) =>
+            {
+                var name = caller.Principal.FindFirst(ClaimTypes.Name)?.Value ?? "";
+                lock (asked)
+                {
+                    asked.Add((name, change.Current?.Title, string.Join(",", change.Previous.Order(StringComparer.Ordinal)), string.Join(",", change.Proposed.Order(StringComparer.Ordinal))));
+                }
+
+                return change.Current is null || name == "alice"; // alice owns the document; creating is free
+            });
+            var alice = authority.Connect(User("alice"));
+            var bob = authority.Connect(User("bob"));
+
+            var created = (await Push(alice, Op("o1", "doc", null, "x|alice,bob")))[0];
+            var edited = (await Push(bob, Op("o2", "doc", created.Version, "y|bob,alice")))[0];
+            var widened = (await Push(bob, Op("o3", "doc", edited.Version, "y|alice,bob,mallory")))[0];
+            var narrowed = (await Push(bob, Op("o4", "doc", edited.Version, "y|bob")))[0];
+            var owner = (await Push(alice, Op("o5", "doc", edited.Version, "z|alice")))[0];
+
+            Check.Equal(PushOutcomeKind.Accepted, created.Kind);
+            Check.Equal(PushOutcomeKind.Accepted, edited.Kind); // the same readers: the hook is not asked
+            Check.Equal((PushOutcomeKind.Rejected, PushErrorCodes.Forbidden), (widened.Kind, widened.ErrorCode));
+            Check.Equal((PushOutcomeKind.Rejected, PushErrorCodes.Forbidden), (narrowed.Kind, narrowed.ErrorCode));
+            Check.Equal(PushOutcomeKind.Accepted, owner.Kind);
+            Check.Sequence(
+                [("alice", (string?)null, "", "alice,bob"), ("bob", "y|bob,alice", "alice,bob", "alice,bob,mallory"), ("bob", "y|bob,alice", "alice,bob", "bob"), ("alice", "y|bob,alice", "alice,bob", "alice")],
+                asked);
+        }),
+
+        new("Authority A3 A5: a readers callback that throws rejects its operation with server-error; the rest of the batch commits", AuthorityCapabilities.Membership, async driver =>
+        {
+            await using var authority = await CreateAsync(driver, membership: true);
+            var alice = authority.Connect(User("alice"));
+
+            var outcomes = await Push(alice, Op("o1", "broken", null, "x|!"), Op("o2", "fine", null, "y|alice"));
+
+            Check.Equal((PushOutcomeKind.Rejected, PushErrorCodes.ServerError), (outcomes[0].Kind, outcomes[0].ErrorCode));
+            Check.Equal(PushOutcomeKind.Accepted, outcomes[1].Kind);
+        }),
+
+        new("Authority P2: a document above the size limit is rejected with payload-too-large; a pull page ends at the byte budget with hasMore", AuthorityCapabilities.None, async driver =>
+        {
+            await using var authority = await CreateAsync(driver, maxDocumentBytes: 4_000, maxPageBytes: 5_000);
+            var client = authority.Connect(SyncCallContext.Anonymous);
+
+            var outcomes = await Push(client, Op("o1", "big", null, new string('x', 5_000)), Op("o2", "a", null, new string('x', 3_000)), Op("o3", "b", null, new string('x', 3_000)));
+            var replay = (await Push(client, Op("o1", "big", null, new string('x', 5_000))))[0];
+            var first = await client.PullAsync(new PullRequest(Checkpoint.Start, 100));
+            var second = await client.PullAsync(new PullRequest(first.Checkpoint, 100));
+
+            Check.Equal((PushOutcomeKind.Rejected, PushErrorCodes.PayloadTooLarge), (outcomes[0].Kind, outcomes[0].ErrorCode));
+            Check.Equal((PushOutcomeKind.Rejected, PushErrorCodes.PayloadTooLarge), (replay.Kind, replay.ErrorCode));
+            Check.Sequence([PushOutcomeKind.Accepted, PushOutcomeKind.Accepted], outcomes.Skip(1).Select(o => o.Kind));
+            Check.Sequence(["a"], first.Changes.Select(c => c.Document.Id));
+            Check.True(first.HasMore);
+            Check.Sequence(["b"], second.Changes.Select(c => c.Document.Id));
+            Check.True(!second.HasMore);
         }),
 
         new("Authority I06 I10: the feed pages every committed document once, latest version, tombstones included", AuthorityCapabilities.None, async driver =>
@@ -615,6 +712,79 @@ public static class AuthorityConformance
 
             await Check.Throws<SyncResetRequiredException>(() => authority.Connect(User("bob")).PullAsync(WithRemovals(alices, 10)));
         }),
+
+        new("Authority C1: a subscription reads its bucket only; parameters are authorized, caller-bound rules use the caller, no subscription reads nothing", AuthorityCapabilities.Rules, async driver =>
+        {
+            await using var authority = await CreateAsync(driver, rules: true);
+            var alice = authority.Connect(User("alice", projects: ["p1"]));
+            await Push(alice, Op("o1", "a", null, "x|p1|alice"));
+            await Push(alice, Op("o2", "b", null, "x|p1|carol"));
+            await Push(authority.Connect(User("carol", projects: ["p2"])), Op("o3", "c", null, "x|p2|alice"));
+
+            var project = await alice.PullAsync(Subscribed(Checkpoint.Start, new SyncSubscription("project", "p1")));
+            var mine = await alice.PullAsync(Subscribed(Checkpoint.Start, new SyncSubscription("mine")));
+            var none = await alice.PullAsync(WithRemovals(Checkpoint.Start, 10));
+            var other = await Catch<SyncTransportException>(() => alice.PullAsync(Subscribed(Checkpoint.Start, new SyncSubscription("project", "p2"))));
+            var impersonated = await Catch<SyncTransportException>(() => alice.PullAsync(Subscribed(Checkpoint.Start, new SyncSubscription("mine", "carol"))));
+
+            Check.Sequence(["a", "b"], project.Changes.Select(c => c.Document.Id).Order(StringComparer.Ordinal));
+            Check.Sequence(["a", "c"], mine.Changes.Select(c => c.Document.Id).Order(StringComparer.Ordinal));
+            Check.Equal(0, none.Changes.Count);
+            Check.True(none.Features?.Contains(SyncFeatures.Rules) == true);
+            Check.Equal(SyncErrorCodes.Forbidden, other.ErrorCode);
+            Check.Equal(SyncErrorCodes.Forbidden, impersonated.ErrorCode);
+        }),
+
+        new("Authority C1: a document that leaves one subscription but stays in another is not removed; leaving a subscription evicts only what no other holds", AuthorityCapabilities.Rules, async driver =>
+        {
+            await using var authority = await CreateAsync(driver, rules: true);
+            var alice = authority.Connect(User("alice", projects: ["p1", "p2"]));
+            var p1 = new SyncSubscription("project", "p1");
+            var mine = new SyncSubscription("mine");
+            var shared = (await Push(alice, Op("o1", "shared", null, "x|p1|alice")))[0].Version;
+            var only = (await Push(alice, Op("o2", "only", null, "x|p1|bob")))[0].Version;
+            await Push(alice, Op("o3", "stays", null, "x|p1|bob"));
+            var since = (await alice.PullAsync(Subscribed(Checkpoint.Start, p1, mine))).Checkpoint;
+
+            await Push(alice, Op("o4", "shared", shared, "y|p2|alice"));
+            await Push(alice, Op("o5", "only", only, "y|p2|bob"));
+            var moved = await alice.PullAsync(Subscribed(since, p1, mine));
+            var leaving = await alice.PullAsync(Subscribed(Checkpoint.Start, p1, mine) with { Leaving = true });
+
+            Check.Sequence(["only"], moved.Removals ?? []);
+            Check.Equal(0, moved.Changes.Count);
+            Check.Sequence(["stays"], leaving.Removals ?? []);
+            Check.Equal(0, leaving.Changes.Count);
+        }),
+
+        new("Authority C1: writes need a bucket the caller may hold, before and after the write", AuthorityCapabilities.Rules, async driver =>
+        {
+            await using var authority = await CreateAsync(driver, rules: true);
+            var alice = authority.Connect(User("alice", projects: ["p1"]));
+            var bob = authority.Connect(User("bob"));
+            var v1 = (await Push(alice, Op("o1", "doc", null, "x|p1|carol")))[0].Version;
+
+            var outsider = (await Push(bob, Op("b1", "doc", v1, "hijack|p1|bob")))[0];
+            var foreign = (await Push(alice, Op("o2", "new", null, "x|p9|carol")))[0];
+            var own = (await Push(bob, Op("b2", "bobs", null, "x||bob")))[0];
+            var moved = (await Push(alice, Op("o3", "doc", v1, "x|p9|carol")))[0];
+
+            Check.Equal((PushOutcomeKind.Rejected, PushErrorCodes.Forbidden), (outsider.Kind, outsider.ErrorCode));
+            Check.Null(outsider.Document);
+            Check.Equal((PushOutcomeKind.Rejected, PushErrorCodes.Forbidden), (foreign.Kind, foreign.ErrorCode));
+            Check.Equal(PushOutcomeKind.Accepted, own.Kind);
+            Check.Equal((PushOutcomeKind.Rejected, PushErrorCodes.Forbidden), (moved.Kind, moved.ErrorCode));
+        }),
+
+        new("Authority C1: a checkpoint of one subscription is not resumed for another", AuthorityCapabilities.Rules, async driver =>
+        {
+            await using var authority = await CreateAsync(driver, rules: true);
+            var alice = authority.Connect(User("alice", projects: ["p1", "p2"]));
+            await Push(alice, Op("o1", "doc", null, "x|p1,p2|alice"));
+            var p1 = (await alice.PullAsync(Subscribed(Checkpoint.Start, new SyncSubscription("project", "p1")))).Checkpoint;
+
+            await Check.Throws<SyncResetRequiredException>(() => alice.PullAsync(Subscribed(p1, new SyncSubscription("project", "p2"))));
+        }),
     ];
 
     /// <summary>The cases a driver with <paramref name="capabilities"/> can run.</summary>
@@ -626,23 +796,44 @@ public static class AuthorityConformance
         Func<SyncCallContext, PushOperation<ConformanceDocument>, ConformanceDocument?, string?>? validator = null,
         Func<SyncCallContext, ConformanceDocument, bool>? canRead = null,
         Func<SyncCallContext, string>? scopeFingerprint = null,
-        bool membership = false) =>
+        bool membership = false,
+        Func<SyncCallContext, SyncReaderChange<ConformanceDocument>, bool>? canChangeReaders = null,
+        int? maxDocumentBytes = null,
+        int? maxPageBytes = null,
+        bool rules = false) =>
         driver.CreateAsync(new AuthorityConformanceOptions
         {
+            MaxDocumentBytes = maxDocumentBytes,
+            MaxPageBytes = maxPageBytes,
+            CanChangeReaders = canChangeReaders,
             Clock = new FixedClock(Now),
             Validator = validator,
             CanRead = canRead,
             ScopeFingerprint = scopeFingerprint,
             Readers = membership ? ReadersOf : null,
             PrincipalKey = membership ? static caller => caller.Principal.FindFirst(ClaimTypes.Name)?.Value : null,
+            Rules = rules ? TestRules : null,
         });
 
-    // Membership cases encode the readers in the title: "text|alice,bob".
-    private static IEnumerable<string> ReadersOf(ConformanceDocument document) =>
-        document.Title.Split('|') is [_, var readers] ? readers.Split(',', StringSplitOptions.RemoveEmptyEntries) : [];
+    // Rules cases encode "text|projects|owner": rule "project" (authorized by the caller's project claims) and rule "mine"
+    // (bound to the caller's name).
+    private static readonly SyncRules<ConformanceDocument> TestRules = new SyncRules<ConformanceDocument>()
+        .Add("project", static document => document.Title.Split('|') is [_, var projects, ..] ? projects.Split(',', StringSplitOptions.RemoveEmptyEntries) : [],
+            static (caller, project) => caller.Principal.HasClaim("project", project))
+        .AddForCaller("mine", static document => document.Title.Split('|') is [_, _, var owner] && owner.Length > 0 ? owner : null,
+            static caller => caller.Principal.FindFirst(ClaimTypes.Name)?.Value);
 
-    private static SyncCallContext User(string name, string scope = "default") =>
-        new(new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, name)], "conformance")), scope);
+    private static PullRequest Subscribed(Checkpoint since, SyncSubscription subscription, params SyncSubscription[] also) =>
+        new(since, 10) { Features = [SyncFeatures.Removals], Subscription = subscription, Also = also };
+
+    // Membership cases encode the readers in the title: "text|alice,bob"; "text|!" makes the callback throw (A3).
+    private static IEnumerable<string> ReadersOf(ConformanceDocument document) =>
+        document.Title.Split('|') is [_, var readers]
+            ? readers == "!" ? throw new InvalidOperationException("readers bug") : readers.Split(',', StringSplitOptions.RemoveEmptyEntries)
+            : [];
+
+    private static SyncCallContext User(string name, string scope = "default", string[]? projects = null) =>
+        new(new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, name), .. (projects ?? []).Select(p => new Claim("project", p))], "conformance")), scope);
 
     private static PullRequest WithRemovals(Checkpoint since, int limit) => new(since, limit) { Features = [SyncFeatures.Removals] };
 

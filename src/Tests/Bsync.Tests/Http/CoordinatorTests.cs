@@ -159,6 +159,39 @@ public sealed class CoordinatorTests
         Assert.All(engines.Where(e => e.Key != "c00"), e => Assert.Equal(2, e.Value.QueryAsync().Result.Count));
     }
 
+    [Fact(DisplayName = "C3 I04: fifteen collections push in one batch request once the server offers it, each decided on its own")]
+    public async Task PushesAreBatched()
+    {
+        var servers = Enumerable.Range(0, 15).ToDictionary(i => $"c{i:00}", _ => Server());
+        var (app, _, _) = await HostAsync(servers, multiplexed: true);
+        await using var _ = app;
+        var requests = 0;
+        var http = new HttpClient(new CountingHandler(() => Interlocked.Increment(ref requests), app.GetTestServer().CreateHandler())) { BaseAddress = app.GetTestServer().BaseAddress };
+        http.DefaultRequestHeaders.Add(TestAuthHandler.UserHeader, "alice");
+        http.DefaultRequestHeaders.Add(TestAuthHandler.TenantHeader, "team");
+        var batch = new HttpPullBatch(http, SyncTestHost.SchemaId) { Window = TimeSpan.FromMilliseconds(50) };
+        var engines = servers.Keys.ToDictionary(
+            name => name,
+            name => new SyncEngine<Note>(
+                new InMemoryLocalStore<Note>(NoteJson.Clone),
+                new HttpSyncTransport<Note>(http, new HttpSyncTransportOptions { Collection = name, SchemaId = SyncTestHost.SchemaId, PullBatch = batch }, SyncTestHost.Json),
+                new HybridLogicalClock($"n-{name}", SystemPhysicalClock.Instance),
+                NoteJson.Clone));
+        await Task.WhenAll(engines.Values.Select(e => e.PullAsync())); // the servers advertise push-batch
+        foreach (var (name, engine) in engines)
+        {
+            await engine.WriteAsync(new Note { Id = $"doc-{name}", Title = name });
+        }
+
+        var before = Volatile.Read(ref requests);
+        var results = await Task.WhenAll(engines.Values.Select(e => e.PushAsync()));
+
+        Assert.InRange(Volatile.Read(ref requests) - before, 1, 3); // a batch or two, not fifteen requests
+        Assert.InRange(batch.PushRequests, 1, 3);
+        Assert.All(results, r => Assert.Equal(1, r.Pushed));
+        Assert.All(servers, s => Assert.NotNull(s.Value.GetVersion($"doc-{s.Key}")));
+    }
+
     [Fact(DisplayName = "C3: a server without pull batches (collections mapped one by one) is pulled per collection")]
     public async Task NoBatchAgainstOlderServers()
     {
@@ -184,7 +217,7 @@ public sealed class CoordinatorTests
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            if (request.RequestUri!.AbsolutePath.EndsWith("/pull", StringComparison.Ordinal))
+            if (request.RequestUri!.AbsolutePath.EndsWith("/pull", StringComparison.Ordinal) || request.RequestUri.AbsolutePath.EndsWith("/push", StringComparison.Ordinal))
             {
                 counted();
             }

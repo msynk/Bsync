@@ -11,6 +11,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\Bsync\Bsync\Bsync.csproj" />
+    <ProjectReference Include="..\..\Bsync\Bsync.Offline\Bsync.Offline.csproj" />
   </ItemGroup>
 
 </Project>

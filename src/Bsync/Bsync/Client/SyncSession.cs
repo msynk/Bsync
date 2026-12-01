@@ -54,6 +54,13 @@ public sealed class SyncSession<TDocument> : IAsyncDisposable, ICoordinatedSessi
     /// <summary>Raised when documents or <see cref="Status"/> may have changed. May run on any thread.</summary>
     public event Action? Changed;
 
+    /// <summary>
+    /// Raised when documents changed, with their ids (D5): this session's commits, and other sessions' commits announced
+    /// over the peer channel. <see cref="SyncChange.Unknown"/> when another session may have changed the replica without
+    /// saying which records. May run on any thread.
+    /// </summary>
+    public event Action<SyncChange>? DocumentsChanged;
+
     /// <summary>The current status.</summary>
     public SyncStatus Status => _status;
 
@@ -118,6 +125,7 @@ public sealed class SyncSession<TDocument> : IAsyncDisposable, ICoordinatedSessi
                 var subscription = engine.Observe(change =>
                 {
                     Changed?.Invoke();
+                    DocumentsChanged?.Invoke(change);
                     peers?.Post(new SyncPeerMessage(SyncPeerSignal.Changed, change.Ids));
                 });
                 var started = new Active(account, replica, engine, transport, stopping, subscription) { Peers = peers };
@@ -194,12 +202,48 @@ public sealed class SyncSession<TDocument> : IAsyncDisposable, ICoordinatedSessi
         {
             case SyncPeerSignal.Changed:
                 Changed?.Invoke();
+                DocumentsChanged?.Invoke(message.Ids.Count == 0 ? SyncChange.Unknown : new SyncChange(SyncChangeKind.Remote, message.Ids));
                 break;
             case SyncPeerSignal.SyncRequested when !IsFollower(active):
                 RequestSync();
                 break;
+            case SyncPeerSignal.Visible when !IsFollower(active) && !_visible:
+                // E1: a hidden lease holder is throttled by the browser; let the visible session sync instead.
+                _visibleSeenAt = _options.TimeProvider.GetUtcNow();
+                active.HandOff = true;
+                RequestSync();
+                break;
+            case SyncPeerSignal.Visible:
+                _visibleSeenAt = _options.TimeProvider.GetUtcNow();
+                break;
+            case SyncPeerSignal.Released when IsFollower(active) && _visible:
+                RequestSync();
+                break;
         }
     }
+
+    private volatile bool _visible = true;
+    private DateTimeOffset? _visibleSeenAt;
+
+    /// <summary>
+    /// Tells the session whether its tab or window is shown (E1). A shown follower asks a hidden lease holder to hand
+    /// over the replication lease, so syncing happens in a tab the browser does not throttle; a hidden session does not
+    /// take the lease back while another session was shown in the last <see cref="SyncSessionOptions{TDocument}.FollowerRefresh"/>
+    /// times ten. Sessions start as shown. The browser registration reports visibility automatically.
+    /// </summary>
+    public void ReportVisibility(bool visible)
+    {
+        _visible = visible;
+        if (visible && _active is { } active && IsFollower(active))
+        {
+            active.Peers?.Post(new SyncPeerMessage(SyncPeerSignal.Visible, []));
+            RequestSync();
+        }
+    }
+
+    // A hidden session leaves the lease to a session that was shown recently (E1).
+    private bool YieldsLease() =>
+        !_visible && _visibleSeenAt is { } seen && _options.TimeProvider.GetUtcNow() - seen < _options.FollowerRefresh * 10;
 
     /// <inheritdoc />
     async Task ICoordinatedSession.SyncNowAsync(CancellationToken cancellationToken)
@@ -634,7 +678,19 @@ public sealed class SyncSession<TDocument> : IAsyncDisposable, ICoordinatedSessi
                 {
                     await ReleaseLeaseAsync(active).ConfigureAwait(false);
                 }
-                if (_options.AcquireLease is { } acquire && active.Lease is null)
+
+                if (active.HandOff)
+                {
+                    // E1: hand the lease to the visible session between runs, never during one.
+                    active.HandOff = false;
+                    if (active.Lease is not null && !_visible)
+                    {
+                        await ReleaseLeaseAsync(active).ConfigureAwait(false);
+                        active.Peers?.Post(new SyncPeerMessage(SyncPeerSignal.Released, []));
+                    }
+                }
+
+                if (_options.AcquireLease is { } acquire && active.Lease is null && !YieldsLease())
                 {
                     try
                     {
@@ -897,6 +953,7 @@ public sealed class SyncSession<TDocument> : IAsyncDisposable, ICoordinatedSessi
         }
 
         var issues = await IssuesAsync(active).ConfigureAwait(false);
+        await RefreshStorageAsync(active).ConfigureAwait(false);
         if (ReferenceEquals(_active, active))
         {
             SetStatus(_status with
@@ -907,7 +964,45 @@ public sealed class SyncSession<TDocument> : IAsyncDisposable, ICoordinatedSessi
                 Conflicts = issues.Conflicts,
                 Rejected = issues.Rejected,
                 Blocked = issues.Blocked,
+                Storage = active.Storage,
+                StorageNearlyFull = active.Storage?.UsedFraction >= _options.StorageWarningFraction,
             });
+        }
+    }
+
+    /// <summary>E3: refreshes the storage estimate, and asks again for persistent storage after a refusal, on their intervals.</summary>
+    private async Task RefreshStorageAsync(Active active)
+    {
+        var now = _options.TimeProvider.GetUtcNow();
+        if (active.Replica.EstimateStorage is { } estimate && (active.StorageCheckedAt is not { } checkedAt || now - checkedAt >= _options.StorageCheckInterval))
+        {
+            active.StorageCheckedAt = now;
+            try
+            {
+                active.Storage = await estimate(CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception error) when (error is not OutOfMemoryException)
+            {
+                // An estimate is a hint; keep the last one.
+            }
+        }
+
+        // Opening the replica asked once already: the first retry waits a full interval.
+        active.PersistenceAskedAt ??= now;
+        if (active.PersistentStorage == false && active.Replica.RequestPersistence is { } request
+            && now - active.PersistenceAskedAt.Value >= _options.PersistenceRetryInterval)
+        {
+            active.PersistenceAskedAt = now;
+            try
+            {
+                if (await request(CancellationToken.None).ConfigureAwait(false))
+                {
+                    active.PersistentStorage = true;
+                }
+            }
+            catch (Exception error) when (error is not OutOfMemoryException)
+            {
+            }
         }
     }
 
@@ -932,7 +1027,7 @@ public sealed class SyncSession<TDocument> : IAsyncDisposable, ICoordinatedSessi
 
     private void SetStatus(SyncStatus status)
     {
-        status = status with { PersistentStorage = _active?.Replica.PersistentStorage };
+        status = status with { PersistentStorage = _active?.PersistentStorage };
         var previous = _status;
         _status = status;
 
@@ -952,6 +1047,12 @@ public sealed class SyncSession<TDocument> : IAsyncDisposable, ICoordinatedSessi
         }
 
         Changed?.Invoke();
+
+        // Without a peer channel, a follower's tick may hide another tab's writes: readers re-read everything.
+        if (status.State == SyncState.Follower && _active?.Peers is null)
+        {
+            DocumentsChanged?.Invoke(SyncChange.Unknown);
+        }
     }
 
     private sealed class Active(string account, LocalReplica<TDocument> replica, SyncEngine<TDocument> engine, ISyncTransport<TDocument> transport, CancellationTokenSource stopping, IDisposable subscription)
@@ -978,5 +1079,14 @@ public sealed class SyncSession<TDocument> : IAsyncDisposable, ICoordinatedSessi
         public ISyncPeerChannel? Peers { get; init; }
         public CancellationTokenRegistration LeaseObservation { get; set; }
         public CancellationTokenSource? NetworkStopping { get; set; }
+
+        // E1: a visible session asked for the lease; released at the top of the next loop turn.
+        public volatile bool HandOff;
+
+        // E3: the replica's current persistence (asked again after a refusal) and storage estimate.
+        public bool? PersistentStorage { get; set; } = replica.PersistentStorage;
+        public StorageEstimate? Storage { get; set; }
+        public DateTimeOffset? StorageCheckedAt { get; set; }
+        public DateTimeOffset? PersistenceAskedAt { get; set; }
     }
 }

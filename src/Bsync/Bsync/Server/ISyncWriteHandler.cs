@@ -13,7 +13,13 @@ namespace Bsync.Server;
 /// <para>
 /// Do not commit, roll back or close <see cref="SyncWriteContext{TDocument}.Transaction"/>, and do not hold it across
 /// network calls: the feed is locked for the whole request. Return <see cref="SyncWriteDecision{TDocument}.RetryLater"/>
-/// instead. An exception fails the whole request, which the client retries with the same operation ids.
+/// instead. A database, I/O or timeout exception fails the whole request, which the client retries with the same
+/// operation ids; any other exception rejects only this operation with <c>server-error</c> and undoes the handler's
+/// writes (A3).
+/// </para>
+/// <para>
+/// The SQL Server and PostgreSQL authorities (D8) run every handler of a request first and write their own feed rows
+/// afterwards in one statement batch, so a handler does not see the feed rows of earlier operations of the same request.
 /// </para>
 /// </remarks>
 /// <typeparam name="TDocument">The synchronized entity type.</typeparam>

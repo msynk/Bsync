@@ -21,6 +21,21 @@ public sealed class SyncEndpointOptions
     public required IReadOnlySet<string> SupportedSchemas { get; init; }
 
     /// <summary>
+    /// Schema histories of the collections (C5). A client that sends an older schema id of a history is served through
+    /// it: its pushed documents are brought up to the current shape (keeping the stored members it does not know, I17)
+    /// and the documents it receives are brought down to its shape. Schema ids of a history are accepted as if they were
+    /// in <see cref="SupportedSchemas"/>. Batches (<c>{prefix}/pull</c>, <c>{prefix}/push</c>) are not offered to such
+    /// clients, which then send per collection.
+    /// </summary>
+    public IReadOnlyList<Bsync.Documents.SyncSchemaMigrations> Migrations { get; init; } = [];
+
+    /// <summary>The history that serves <paramref name="schema"/> through a projection, if any.</summary>
+    internal Bsync.Documents.SyncSchemaMigrations? ProjectionFor(string schema) =>
+        Migrations.FirstOrDefault(m => m.NeedsProjection(schema));
+
+    internal bool Accepts(string schema) => SupportedSchemas.Contains(schema) || Migrations.Any(m => m.Schemas.Contains(schema));
+
+    /// <summary>
     /// Derives the caller's scope (for example a tenant id) from the authenticated request. Return
     /// <see langword="null"/> to refuse the request with <c>forbidden</c>. Never read the scope from the
     /// request body or an unauthenticated header. Required: there is no default scope (plan item A1). Use

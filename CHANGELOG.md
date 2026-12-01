@@ -55,10 +55,160 @@ User-visible changes per release. Pre-1.0: a minor release may break, a patch re
   complete and canceled jobs older than `BlobTransferManagerOptions.TerminalJobRetention` (default seven days). New
   `BlobTransferJob.FinishedUtc` and `KeepOffline`. **Behavior change:** code that relied on a finished download staying
   pinned must pass `keepOffline: true` or pin the content itself.
+- **Breaking (D1): attachments and offline orchestration moved out of the core package.** `Bsync` keeps the protocol,
+  engine, client and server APIs (213 public types, from 288). The `Bsync.Blobs` types, account maintenance and
+  composition and `ProtectedOrchestrationStore` are now in the new package **`Bsync.Attachments`**; offline packages,
+  `RecoverableWorkflow`, `LocalReadModel`, `BackgroundWorkDispatcher` and `OfflineDiagnosticExport` are in the new package
+  **`Bsync.Offline`**. Namespaces are unchanged: reference the package and rebuild. `Bsync.Blazor`, `Bsync.Storage.Sqlite`
+  and `Bsync.Server.AspNetCore` bring `Bsync.Attachments` along. `OfflineDiagnosticExport.ReadJson` is now
+  `OfflineDiagnosticReport.ReadJson` (in the core) (ADR-051).
+- **Browser storage evaluation (E2):** `src/Tools/Bsync.BrowserStorageEvaluation` measures IndexedDB against SQLite-WASM
+  on OPFS in a worker for the store's access patterns in Chromium, Firefox and WebKit. IndexedDB was faster in every
+  one, so it stays the browser store (ADR-050).
+- **Faster IndexedDB reads (P9):** `QueryAsync`, `QueryPageAsync` and index queries get the stored documents as one
+  UTF-8 JSON array (a byte array across interop) and parse it in one pass, instead of a JSON string holding a JSON string
+  per document. At 100,000 documents of 2 KiB a full scan takes 3.3 s in Chromium and 4.1 s in Firefox and a first page
+  27 ms and 4 ms; the browser suite asserts budgets for both (guide, browser budgets).
+- **Sync rules (C1):** declarative partial replication. `new SyncRules<T>().Add("project", t => t.ProjectId, (caller, id) =>
+  IsMember(caller, id)).AddForCaller("mine", t => t.AssigneeId, caller => caller.UserId)`, set as `Rules` on the
+  in-memory, PostgreSQL or SQL Server authority (or `AddCollection(..., configure: c => c with { Rules = rules })`), puts
+  each document into membership buckets at write time. Replicas subscribe on demand with the injected
+  `SyncSubscriptions<T>` (`Subscribe("project", id)`, `Unsubscribe`, `Set`); new subscriptions download, dropped ones
+  evict what no other subscription holds, and refused ones are reported in `Refused`. Protocol: `PullRequest.Subscription`,
+  `Also`, `Leaving` and feature `rules`. Writes need a bucket the caller may hold (ADR-049).
+- **`Bsync.Maui` package (E4, Build-only):** the native background runtime moves from the samples into a package:
+  `BackgroundSyncRuntime` (was the sample's `NativeBackgroundRuntime`), `WorkManagerScheduler` and `BsyncSyncWorker`
+  (was `AndroidBackgroundScheduler`/`AccountSyncWorker`; new Java name `dev.bsync.maui.BsyncSyncWorker`), with
+  long-running `dataSync` foreground work for transfers (`ForegroundNotification`, `ForegroundBudget`),
+  `ProcessingTaskScheduler` for iOS and Mac Catalyst (was `IosBackgroundScheduler`), `UrlSessionBackgroundDownloads`
+  (was `IosBackgroundDownloads`) with `BackgroundDownloadInbox`, and `SecureStorageLocalKeys` (was the MAUI sample's
+  `ProtectedLocalKeys`, same storage names) with `ProvisionAsync`. A locked device defers work everywhere. It builds for
+  `net10.0` by default and for Android, iOS and Mac Catalyst with `-p:BsyncMauiPlatforms=true`; device behavior is not
+  yet qualified (E6, R7) (ADR-048).
+- **EF Core integration (D9):** new package `Bsync.Server.EntityFrameworkCore`. `SyncEntitySet<TDocument, TEntity>` maps
+  an EF entity set to a sync collection (primary key as document id, members by name from the EF model, a scope column);
+  `collection.WithEntityFramework(connection => new AppDb(...), set)` applies replicated writes to the rows in the sync
+  transaction, and `db.SaveChangesAndPublishAsync(SyncProjection.For(set, authority))` publishes the application's own
+  adds, changes and deletes in the same transaction as `SaveChanges`. Verified on PostgreSQL and SQL Server (ADR-047).
+- **Source generator (D4):** the `Bsync` package now includes an incremental generator. A `[SyncDocument]` partial class
+  (deriving from the new `SyncEntity` base class, or declaring `Id`, `UpdatedAt` and `Deleted`) gets `SyncClone` (a copy
+  without reflection or JSON), `SyncIndexes` from `[SyncIndexed]` properties, `SyncMergeOptions` from `[SyncMergeAsSet]`
+  and `[SyncMergeAsCounter]`, and typed `AddXxx()` registrations for `AddBsync` and `AddBsyncServer` bound to the JSON
+  context that serializes the class. Diagnostics `BSYNC001`–`BSYNC005` explain what it cannot generate (ADR-046).
+- **Live page stream (C2):** a group of collections (`MapSyncCollections`, `MapBsync`) also serves `POST {prefix}/stream`
+  (feature `pull-stream`, protocol §8): one Server-Sent Events connection per account that carries pull pages, not
+  only hints, from checkpoints the client names, continuing after every commit in the caller's scope. Transports that
+  share an `HttpPullBatch` (`AddBsync` with more than one collection) listen on that one connection and answer their
+  next pull from the delivered page, so a change reaches a live client without a pull request. Older servers and
+  single collections keep their hint streams. New `HttpPullBatch.StreamRequests`, `StreamedPages` and `PageLifetime`,
+  `SyncFeatures.PullStream` (ADR-045).
+- **Fix: lost bytes under a stale size record are downloaded again:** when a cache still reports a size for content
+  whose bytes are gone (the browser store keeps sizes in a separate object store), `HttpBlobTransfer.DownloadAsync`
+  now treats the content as missing and downloads it, instead of throwing `BlobCorruptedException` and leaving the
+  package repair in `RecoveryRequired`. Readable bytes that fail verification are still retained for explicit repair.
 - **Transfer jobs recover by themselves (B5):** a locked key defers a job with backoff (`WaitingForConnectivity`,
   `key-locked`) instead of failing it for good; an unexpected exception is recorded on its job (`unexpected-error`,
   retried with backoff, failed after five attempts) instead of leaving it `Running` and making `DrainAsync` throw. New
   `BlobTransferManager.ListAsync(state)` and `ResumeCredentialWaitsAsync()` (call it after the host renewed credentials).
+- **Set-based pushes on both database authorities (P1, ADR-042):** a push locks its feed and loads every receipt,
+  document and access row in one round trip, decides in memory and writes every row in a second (PostgreSQL `unnest`,
+  SQL Server table-valued parameters), so the feed lock is held for a fixed number of round trips instead of four to
+  seven per operation. Both take a `LockTimeout` (default 10 s; PostgreSQL also a `StatementTimeout`, default 30 s);
+  a push that waits longer is answered `unavailable`. PostgreSQL sends `NOTIFY` after the commit, coalesced per scope,
+  instead of inside the transaction (which serialized commits across all feeds). Run
+  `Bsync.Benchmarks throughput …` and `server-alloc …` for the numbers on your hardware.
+- **PostgreSQL write handler and caller transactions (D8, O5):** `PostgreSqlSyncAuthorityOptions.WriteHandler` takes the
+  same `ISyncWriteHandler<T>` as SQL Server (savepoint per operation and per dependency group),
+  `PushAsync(context, request, transaction)` enlists in a caller's READ COMMITTED transaction, and
+  `AcquirePublicationLockAsync(scope, transaction)` takes the feed lock before domain rows, as on SQL Server.
+- **Bounded pull pages and document size (P2):** pull pages end at `MaxPageBytes` (default 16 MiB of document JSON;
+  `hasMore` is set and at least one change is always returned), and a pushed document larger than `MaxDocumentBytes`
+  (default 4 MiB) is rejected with `payload-too-large`, which the replica parks. The in-memory server has both as opt-in
+  options; the conformance suite checks them on every authority.
+- **Devtools (O3):** `SyncDiagnosticsPanel<T>` shows a collection's status, storage and issues with their actions, and
+  `OfflineDiagnosticReportView` shows a report from `OfflineDiagnosticExport` (read back with `ReadJson`).
+- **Operator API (O2):** `app.MapBsyncAdmin(audit)` serves `GET sync/admin/collections` (per scope: head, retention
+  horizon, kept accepted, conflict and rejection receipts), `POST sync/admin/epoch` (new epoch after a restore) and the
+  replica audit, including replicas that stopped syncing (`ISyncReplicaAudit.GetQuietAsync`). Authorities implement the
+  new `ISyncAdministration`. Put an operator authorization policy on the returned group.
+- **Data migrations (C5):** a server describes a collection's schema history with `SyncSchemaMigrations` (JSON
+  `Up`/`Down` steps; `SyncSchemaMigration.KeepingUnknown` for added or renamed members) in
+  `SyncEndpointOptions.Migrations`. Clients of an older schema then read documents in their shape, and their writes
+  keep the stored members they do not know (I17). On the device, `SyncOptions.Upgrade` brings documents an older app
+  stored to the current shape on read and before they are pushed, and `SyncEngine.UpgradeStoredAsync` rewrites the
+  store in pages.
+- **Batched pushes (C3):** a collection group (`MapSyncCollections`, `MapBsync`) accepts the pushes of several
+  collections in one request (`POST {prefix}/push`, feature `push-batch`), each decided as by its own endpoint.
+  `HttpPullBatch` now batches pushes as well as pulls; `AddBsync` shares one per account when it registers several
+  collections.
+- **Attachments facade (D7):** `Attachments` puts the managed cache, durable transfer jobs and HTTP transfer behind
+  one object: `ImportAsync` (pinned until the document is accepted), `ReadyToPush<T>` (a document waits until the server
+  holds its files), `EnsureLocalAsync`/`OpenAsync`, `ReleaseAcceptedAsync` and `RunMaintenanceAsync(budget)`.
+  `BrowserAttachments.OpenAsync` and `SqliteAttachments.OpenAsync` open it per account.
+- **Live queries and Blazor components (D5, D6):** `ISyncCollection.Subscribe(Action<SyncChange>)` reports the ids of
+  changed documents (`SyncChange.Unknown` when not known) and `LiveQuery<T>` keeps a query's results current, re-running
+  only when a change can affect them. `Bsync.Blazor.Components` adds `LiveQueryView<T>` (with a prerender hand-off so
+  Auto mode does not fetch twice or flash empty), `SyncStatusProvider<T>` (cascading `SyncStatus`) and
+  `SyncIssueList<T>` (conflicts and rejections with their actions).
+- **One builder per side (D2, D3):** clients register everything with
+  `services.AddBsync(b => b.UseHttp(url).UseIndexedDb().AddCollection<Note>("notes", json))` (`UseSqlite(folder)` on
+  native hosts, `UseInMemory()` in tests); servers with
+  `services.AddBsyncServer(b => b.UsePostgreSql(dataSource).AddCollection<Note>("notes", json))` and
+  `app.MapBsync(resolveScope)`, which fails closed. The constructors and `Add…SyncCollection` methods remain.
+- **Documentation reset (D10):** a [getting started](docs/getting-started.md) page per host, a
+  [concepts](docs/concepts.md) page, and a README reduced to a landing page.
+- **Restore drills in CI (O6):** PostgreSQL (`pg_dump`/`pg_restore`) and SQL Server (`BACKUP`/`RESTORE`) drills run the
+  documented restore procedure end to end; documentation rate-limit recipes per tenant and per user (O4).
+- **Sync moves to a visible tab (E1):** a session told it is shown (`SyncSession.ReportVisibility`, reported by the
+  browser registration) asks a hidden lease holder to hand over the replication lease, so syncing runs in a tab the
+  browser does not throttle. New peer signals `Visible` and `Released`.
+- **Storage pressure in the status (E3):** `SyncStatus.Storage` carries the browser's storage estimate and
+  `SyncStatus.StorageNearlyFull` warns at `StorageWarningFraction` (80 %) of the quota; after a refusal the session asks
+  again for persistent storage every `PersistenceRetryInterval` (one hour). `LocalReplica.EstimateStorage` and
+  `RequestPersistence` let other hosts provide the same.
+- **Per-context encryption subkeys (B12, ADR-044):** `PlatformBlobEncryption` and `BrowserBlobEncryption` seal every
+  envelope with a key derived by HKDF-SHA256 from the key and the envelope's associated data, so the random-nonce limit
+  applies per object, chunk or record instead of per key, and no invocation ledger is needed. The envelope format is
+  unchanged; envelopes written before still open. `IEncryptionUsageBudget`, `OrchestrationEncryptionUsageBudget` and
+  `BudgetedBlobEncryption` are obsolete. `BlobEncryption.DeriveEnvelopeKey` exposes the derivation for independent
+  implementations.
+- **One interop call per IndexedDB write (P10):** the IndexedDB store keeps the stamped records it last read or wrote,
+  so a local write is one `commit` call instead of a read, a commit and a count: the commit returns the new stamps and
+  the dirty count from its own transaction, and a record another tab changed meanwhile is answered with its current
+  state for an immediate retry.
+- **Blazor Server ordered queries without a scan limit (P15):** `ServerSyncCollection` evaluates a custom order or an
+  index range in one streaming pass that keeps only `Skip + Limit` documents, so it no longer throws above 10,000
+  documents and its memory is bounded by the page. `ServerSyncCollection.ScanLimit` is obsolete.
+- **Server telemetry (O1):** the database authorities record `bsync.authority.push.lock_wait` (feed contention) and
+  `bsync.authority.pull.versions_behind` (replication lag), and the endpoints count `bsync.server.push.repeated_unavailable`
+  and log `SyncPushRepeatedlyUnavailable` when a replica keeps resending a push that fails with 503.
+- **Hints per principal (P3):** with read membership, a commit names the principals whose access changed
+  (`AuthorityCommit.Principals`) and a hint stream wakes only for its own principal (`ISyncCommitNotifier.HintPrincipal`),
+  so a commit no longer wakes, or tells, every client of the tenant. Measured with 10,000 SSE streams (`hints 10000`).
+- **Commit hints (P3, P7):** SQL Server polling reads only the feeds whose new `rowversion` changed (below
+  `MIN_ACTIVE_ROWVERSION()`), not every feed head. PostgreSQL publications in a caller transaction now hint on the same
+  instance once that transaction commits, `PostgreSqlSyncAuthority.NotifyCommitted` exists, and the listener restarts
+  and logs (new `Logger` option) on any fault. A subscriber that throws no longer stops other subscribers, the listener
+  or the poller (both authorities; SQL Server also has a `Logger` option).
+- **Durable retention (P4, C10, ADR-043):** PostgreSQL and SQL Server implement the new `ISyncRetentionState`: head
+  samples live in the database (purging survives restarts and needs no memory per scope), receipts of every kind are
+  purged by age, and a database lock lets one instance at a time purge a collection. `SyncRetention` uses it
+  automatically.
+- **Leaner storage (P5, P6):** an accepted receipt no longer stores a copy of a document stored exactly as submitted
+  (the replayed request carries it); revoked access rows at or below the retention horizon are purged with the
+  tombstones; PostgreSQL keys every table by an integer feed id instead of repeating collection and scope text
+  (schema 3), serializes each pushed document once, reads the epoch inside the pull's own transaction on one
+  connection, and swaps a new epoch in one step.
+- **Reader changes can be authorized; unreadable documents reveal nothing but `forbidden` (A5):** the three authorities
+  take a new optional `CanChangeReaders` hook. With read membership, it receives a `SyncReaderChange` (the operation,
+  the stored document, the readers before the write and the readers the submitted document would grant) whenever a
+  write would change who may read a document, and a refusal rejects the operation with `forbidden`. Without the hook,
+  every current reader may still change the readers. All three authorities now check in one order: clock skew,
+  retention horizon, read membership, the stored document, `CanWrite`, the reader change, `Validator`, the base
+  version. A caller that may not read an existing document therefore gets a plain `forbidden` whatever the operation's
+  base or content, never a conflict, a validator code or a hook failure. In-memory and PostgreSQL used to run
+  `CanWrite` (and in-memory also `Validator`) for such callers; now they don't. A `Readers` callback that throws
+  rejects its operation with `server-error`.
 - **Handing a document away ends clean (A4):** a push request may now carry `features`; a replica that sends `removals`
   gets a write that removes its own read access answered `accepted` with the version and without a document, and drops
   its copy (a later local edit is hidden and parked, like a pulled removal). Replicas that do not send the feature get

@@ -65,15 +65,18 @@ public sealed class ServerCollectionScaleTests
         Assert.Equal(1, authority.Lists);
     }
 
-    [Fact(DisplayName = "P15: counting streams through the scope, beyond the scan limit a sorted query keeps")]
+    [Fact(DisplayName = "P15: counting and ordered queries stream through a scope of any size; an ordered query keeps only its page")]
     public async Task CountsHaveNoScanLimit()
     {
-        var authority = new Synthetic(ServerSyncCollection<Note>.ScanLimit + 50);
+        var authority = new Synthetic(10_050);
         using var collection = Collection(authority);
 
-        Assert.Equal(ServerSyncCollection<Note>.ScanLimit + 50, await collection.CountAsync());
-        Assert.Equal((ServerSyncCollection<Note>.ScanLimit + 50) / 2, await collection.CountAsync(new SyncQuery<Note> { Where = n => n.Title == "even" }));
-        await Assert.ThrowsAsync<NotSupportedException>(() => collection.QueryAsync(new SyncQuery<Note> { Order = (a, b) => string.CompareOrdinal(b.Id, a.Id) }));
+        Assert.Equal(10_050, await collection.CountAsync());
+        Assert.Equal(10_050 / 2, await collection.CountAsync(new SyncQuery<Note> { Where = n => n.Title == "even" }));
+        var descending = await collection.QueryAsync(new SyncQuery<Note> { Order = (a, b) => string.CompareOrdinal(b.Id, a.Id), Skip = 1, Limit = 3 });
+        Assert.Equal(["n010048", "n010047", "n010046"], descending.Select(n => n.Id));
+        var tied = await collection.QueryAsync(new SyncQuery<Note> { Order = (a, b) => string.CompareOrdinal(a.Title, b.Title), Limit = 2 });
+        Assert.Equal(["n000000", "n000002"], tied.Select(n => n.Id)); // "even" first; ties by id
     }
 
     [Fact(DisplayName = "P15: a burst of commits raises one change notification, off the committing thread")]

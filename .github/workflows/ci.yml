@@ -78,6 +78,14 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 10.0.x
+      # The restore drill (O6) runs pg_dump and pg_restore of the server's major version.
+      - name: PostgreSQL 17 client tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-client-17
+          echo "BSYNC_PG_BIN=/usr/lib/postgresql/17/bin" >> "$GITHUB_ENV"
       - run: dotnet test src/Tests/Bsync.Tests.PostgreSql -c Release --logger "trx;LogFileName=postgres.trx"
       - uses: actions/upload-artifact@v4
         if: always()
@@ -166,7 +174,7 @@ jobs:
         with:
           dotnet-version: 10.0.x
       - run: >-
-          for p in Bsync Bsync.Blazor Bsync.Server.AspNetCore Bsync.Server.PostgreSql Bsync.Server.SqlServer Bsync.Storage.Sqlite;
+          for p in Bsync Bsync.Attachments Bsync.Offline Bsync.Blazor Bsync.Server.AspNetCore Bsync.Server.EntityFrameworkCore Bsync.Server.PostgreSql Bsync.Server.SqlServer Bsync.Storage.Sqlite;
           do dotnet pack src/Bsync/$p -c Release -o artifacts/packages -p:VersionSuffix=$BSYNC_PACKAGE_SUFFIX || exit 1; done
       - name: Resolve the packed version
         run: echo "BSYNC_PACKAGE_VERSION=$(ls artifacts/packages/Bsync.Storage.Sqlite.*.nupkg | sed -E 's|.*/Bsync\.Storage\.Sqlite\.(.*)\.nupkg|\1|')" >> "$GITHUB_ENV"
@@ -193,7 +201,7 @@ jobs:
         with:
           name: packages
           path: artifacts/packages
-      # After archiving the six candidate packages: published fixtures add older archives to the local-only feed.
+      # After archiving the nine candidate packages: published fixtures add older archives to the local-only feed.
       - name: Published 0.5.0 metadata upgrade and downgrade refusal
         run: python scripts/check_capabilities_migration.py --version "$BSYNC_PACKAGE_VERSION" --output artifacts/capabilities-migration
       - uses: actions/upload-artifact@v4

@@ -47,6 +47,8 @@ public sealed class InMemorySyncServer<TDocument> : ISyncAuthority<TDocument>, I
     private readonly IPhysicalClock _physical;
     private readonly InMemorySyncServerOptions<TDocument> _options;
     private readonly object _gate = new();
+    private readonly Func<TDocument, IEnumerable<string>>? _readers;
+    private readonly Func<SyncCallContext, string?>? _principalKey;
     private readonly HybridLogicalClock _publisherClock;
 
     // ADR-015: per principal, one access row per document it can or could read: the version of the row's last change and
@@ -90,7 +92,14 @@ public sealed class InMemorySyncServer<TDocument> : ISyncAuthority<TDocument>, I
             throw new ArgumentException("Readers and PrincipalKey are set together.", nameof(options));
         }
 
+        if (options.Rules is not null && options.Readers is not null)
+        {
+            throw new ArgumentException("Set either Rules or Readers and PrincipalKey.", nameof(options));
+        }
+
         _options = options;
+        _readers = options.Readers ?? (options.Rules is { } rules ? rules.BucketsOf : null);
+        _principalKey = options.PrincipalKey ?? (options.Rules is not null ? static caller => caller.Bucket : null);
         _clone = options.Cloner;
         _fingerprint = options.Fingerprint;
         _physical = options.PhysicalClock ?? SystemPhysicalClock.Instance;
@@ -130,6 +139,26 @@ public sealed class InMemorySyncServer<TDocument> : ISyncAuthority<TDocument>, I
                 _receipts.ToDictionary(kv => kv.Key, kv => (kv.Value.Fingerprint, kv.Value.Outcome with { Document = kv.Value.Outcome.Document is { } d ? _clone(d) : null }), StringComparer.Ordinal),
                 _sequence,
                 _purgedThrough);
+        }
+    }
+
+    /// <summary>The state of this server's feed under the name <paramref name="scope"/> (O2).</summary>
+    internal SyncFeedState FeedState(string scope)
+    {
+        lock (_gate)
+        {
+            long accepted = 0, conflicts = 0, rejections = 0;
+            foreach (var receipt in _receipts.Values)
+            {
+                switch (receipt.Outcome.Kind)
+                {
+                    case PushOutcomeKind.Accepted: accepted++; break;
+                    case PushOutcomeKind.Conflict: conflicts++; break;
+                    case PushOutcomeKind.Rejected: rejections++; break;
+                }
+            }
+
+            return new SyncFeedState(scope, _sequence, _purgedThrough, accepted, conflicts, rejections);
         }
     }
 
@@ -196,6 +225,14 @@ public sealed class InMemorySyncServer<TDocument> : ISyncAuthority<TDocument>, I
             throw new SyncProtocolException("The pull limit must be at least 1.");
         }
 
+        // C1: a rules pull reads one subscription's bucket; its checkpoint is bound to that bucket.
+        HashSet<string>? others = null;
+        if (_options.Rules is { } rules)
+        {
+            (var bucket, others) = rules.ResolvePull(context, request);
+            context = context with { Bucket = bucket };
+        }
+
         var since = ParseCheckpoint(context, request.Since);
         var limit = Math.Min(request.BatchSize, _options.MaxPageSize);
 
@@ -208,9 +245,9 @@ public sealed class InMemorySyncServer<TDocument> : ISyncAuthority<TDocument>, I
                 throw new SyncResetRequiredException("The checkpoint is older than the retention horizon.", ResetReasons.Expired);
             }
 
-            if (_options.PrincipalKey is { } principalKey)
+            if (_principalKey is { } principalKey)
             {
-                return PullMembership(context, request, principalKey(context), since, limit);
+                return PullMembership(context, request, principalKey(context), since, limit, others);
             }
 
             var candidates = _documents.Values
@@ -221,6 +258,11 @@ public sealed class InMemorySyncServer<TDocument> : ISyncAuthority<TDocument>, I
 
             var hasMore = candidates.Count > limit;
             var window = candidates.Take(limit).ToList();
+            if (_options.MaxPageBytes is { } budget && Cut(window.Select(e => (TDocument?)e.Document).ToList(), budget) is { } keep)
+            {
+                window.RemoveRange(keep, window.Count - keep);
+                hasMore = true;
+            }
 
             // Unreadable documents are skipped, but the checkpoint still moves past them.
             var page = window
@@ -233,23 +275,56 @@ public sealed class InMemorySyncServer<TDocument> : ISyncAuthority<TDocument>, I
         }
     }
 
+    /// <summary>P2: how many leading entries fit in <paramref name="budget"/> bytes (at least one), or null when all do.</summary>
+    private int? Cut(List<TDocument?> documents, int budget)
+    {
+        var bytes = 0L;
+        for (var i = 0; i < documents.Count; i++)
+        {
+            bytes += documents[i] is { } document ? SizeOf(document) : 0;
+            if (i > 0 && bytes > budget)
+            {
+                return i;
+            }
+        }
+
+        return null;
+    }
+
     /// <summary>
     /// ADR-015: reads the caller's access rows in version order, so pages are full and cost follows what the caller can
     /// see. Revoked rows become removals for replicas that asked for them; others must resnapshot (<c>scope-changed</c>).
     /// </summary>
-    private PullResult<TDocument> PullMembership(SyncCallContext context, PullRequest request, string? key, long since, int limit)
+    private PullResult<TDocument> PullMembership(SyncCallContext context, PullRequest request, string? key, long since, int limit, HashSet<string>? others = null)
     {
+        // C1: a document still held by another subscription of the replica is not removed; leaving a subscription
+        // evicts what only it held.
+        var leaving = request.Leaving && others is not null;
+        bool HeldElsewhere(string id) => others is not null && others.Any(o => _access.TryGetValue(o, out var rows) && rows.TryGetValue(id, out var row) && row.Granted);
         var rows = key is not null && _access.TryGetValue(key, out var mine)
             ? mine.Where(kv => kv.Value.Version > since).OrderBy(static kv => kv.Value.Version).Take(limit + 1).ToList()
             : [];
         var hasMore = rows.Count > limit;
         var window = rows.Take(limit).ToList();
+        if (_options.MaxPageBytes is { } budget && Cut(window.Select(row => row.Value.Granted ? _documents[row.Key].Document : null).ToList(), budget) is { } keep)
+        {
+            window.RemoveRange(keep, window.Count - keep);
+            hasMore = true;
+        }
+
         var acceptsRemovals = request.Features?.Contains(SyncFeatures.Removals, StringComparer.Ordinal) == true;
         var changes = new List<RemoteChange<TDocument>>();
         var removals = new List<string>();
         foreach (var (id, access) in window)
         {
-            if (access.Granted)
+            if (leaving)
+            {
+                if (access.Granted && !HeldElsewhere(id))
+                {
+                    removals.Add(id);
+                }
+            }
+            else if (access.Granted)
             {
                 var entry = _documents[id];
                 if (_options.CanRead?.Invoke(context, entry.Document) ?? true)
@@ -260,6 +335,11 @@ public sealed class InMemorySyncServer<TDocument> : ISyncAuthority<TDocument>, I
             else if (since > 0)
             {
                 // A snapshot from the start never needs a removal: the replica holds nothing it may not see.
+                if (HeldElsewhere(id))
+                {
+                    continue;
+                }
+
                 if (!acceptsRemovals)
                 {
                     throw new SyncResetRequiredException("A document left this caller's view.", ResetReasons.ScopeChanged);
@@ -269,10 +349,17 @@ public sealed class InMemorySyncServer<TDocument> : ISyncAuthority<TDocument>, I
             }
         }
 
+        if (leaving && !acceptsRemovals)
+        {
+            throw new SyncProtocolException("Leaving a subscription needs the removals feature.");
+        }
+
         var position = window.Count > 0 ? window[^1].Value.Version : Math.Max(since, 0);
         return new PullResult<TDocument>(changes, FormatCheckpoint(context, position), hasMore)
         {
-            Features = [SyncFeatures.Groups, SyncFeatures.Limits, SyncFeatures.ServerTime, SyncFeatures.Retention, SyncFeatures.Removals],
+            Features = _options.Rules is null
+                ? [SyncFeatures.Groups, SyncFeatures.Limits, SyncFeatures.ServerTime, SyncFeatures.Retention, SyncFeatures.Removals]
+                : [SyncFeatures.Groups, SyncFeatures.Limits, SyncFeatures.ServerTime, SyncFeatures.Retention, SyncFeatures.Removals, SyncFeatures.Rules],
             Limits = new SyncLimits(_options.MaxOperationsPerPush, _options.MaxPageSize),
             ServerTime = _physical.NowMilliseconds(), RetentionHorizon = _purgedThrough,
             Removals = acceptsRemovals ? removals : null,
@@ -303,8 +390,10 @@ public sealed class InMemorySyncServer<TDocument> : ISyncAuthority<TDocument>, I
 
         var outcomes = new PushOutcome<TDocument>[request.Operations.Count];
         var documentsInRequest = new HashSet<string>(StringComparer.Ordinal);
+        HashSet<string>? principals;
         lock (_gate)
         {
+            _touched = _readers is null ? null : new HashSet<string>(StringComparer.Ordinal);
             var groups = new Dictionary<string, List<int>>(StringComparer.Ordinal);
             for (var i = 0; i < request.Operations.Count; i++)
             {
@@ -322,6 +411,9 @@ public sealed class InMemorySyncServer<TDocument> : ISyncAuthority<TDocument>, I
             {
                 ApplyGroup(context, group, members, request.Operations, outcomes, documentsInRequest, request.AcceptsHidden);
             }
+
+            principals = _touched;
+            _touched = null;
         }
 
         var committed = request.Operations
@@ -332,7 +424,7 @@ public sealed class InMemorySyncServer<TDocument> : ISyncAuthority<TDocument>, I
         if (committed.Count > 0)
         {
             // Outside the lock: handlers must never delay or block writers.
-            Committed?.Invoke(new AuthorityCommit(context.Scope, committed));
+            Committed?.Invoke(new AuthorityCommit(context.Scope, committed) { Principals = principals });
         }
 
         return new PushResult<TDocument>(outcomes);
@@ -340,6 +432,12 @@ public sealed class InMemorySyncServer<TDocument> : ISyncAuthority<TDocument>, I
 
     /// <inheritdoc />
     public event Action<AuthorityCommit>? Committed;
+
+    /// <inheritdoc />
+    public string? HintPrincipal(SyncCallContext caller) => _principalKey?.Invoke(caller);
+
+    // Principals whose access rows the current push changed (P3); set only while a push holds the lock.
+    private HashSet<string>? _touched;
 
     /// <inheritdoc />
     /// <remarks>This server is one feed: <paramref name="scope"/> only labels the commit hint (use <see cref="ScopedAuthority{TDocument}"/> for per-scope feeds). It has no database, so <paramref name="transaction"/> must be <see langword="null"/>.</remarks>
@@ -519,11 +617,13 @@ public sealed class InMemorySyncServer<TDocument> : ISyncAuthority<TDocument>, I
 
     /// <summary>With membership, whether the caller is among the current readers of <paramref name="id"/>.</summary>
     private bool MayRead(SyncCallContext context, string id) =>
-        _options.PrincipalKey is not { } principal
-        || (principal(context) is { } key && SyncIds.IsValid(key) && _documents.TryGetValue(id, out var entry) && entry.Readers?.Contains(key) == true);
+        _options.Rules is { } rules
+            ? _documents.TryGetValue(id, out var held) && rules.Admits(context, held.Readers)
+            : _principalKey is not { } principal
+              || (principal(context) is { } key && SyncIds.IsValid(key) && _documents.TryGetValue(id, out var entry) && entry.Readers?.Contains(key) == true);
 
     private bool SameReaders(TDocument candidate, Entry current) =>
-        _options.Readers is not { } readers || (current.Readers ?? EmptyReaders).SetEquals(readers(candidate));
+        _readers is not { } readers || (current.Readers ?? EmptyReaders).SetEquals(readers(candidate));
 
     private static readonly HashSet<string> EmptyReaders = new(StringComparer.Ordinal);
 
@@ -531,12 +631,14 @@ public sealed class InMemorySyncServer<TDocument> : ISyncAuthority<TDocument>, I
     private void Store(string id, TDocument stored, long version)
     {
         HashSet<string>? readers = null;
-        if (_options.Readers is { } compute)
+        if (_readers is { } compute)
         {
             var before = _documents.TryGetValue(id, out var previous) ? previous.Readers ?? EmptyReaders : EmptyReaders;
 
             // A tombstone goes to everyone who could read the document, so each of them learns about the delete.
             readers = stored.Deleted ? [.. before] : compute(stored).ToHashSet(StringComparer.Ordinal);
+            _touched?.UnionWith(readers);
+            _touched?.UnionWith(before);
             foreach (var principal in readers)
             {
                 Rows(principal)[id] = new Access(version, Granted: true);
@@ -644,7 +746,7 @@ public sealed class InMemorySyncServer<TDocument> : ISyncAuthority<TDocument>, I
         }
     }
 
-    private static PushOutcome<TDocument>? Validate(PushOperation<TDocument>? operation, HashSet<string> documentsInRequest)
+    private PushOutcome<TDocument>? Validate(PushOperation<TDocument>? operation, HashSet<string> documentsInRequest)
     {
         if (operation is null || !SyncIds.IsValid(operation.OperationId))
         {
@@ -659,10 +761,19 @@ public sealed class InMemorySyncServer<TDocument> : ISyncAuthority<TDocument>, I
             return PushOutcome<TDocument>.Rejected(operation.OperationId, PushErrorCodes.Invalid, "Malformed operation.");
         }
 
-        return documentsInRequest.Add(operation.DocumentId)
-            ? null
-            : PushOutcome<TDocument>.Rejected(operation.OperationId, PushErrorCodes.Invalid, "A push may contain one operation per document.");
+        if (!documentsInRequest.Add(operation.DocumentId))
+        {
+            return PushOutcome<TDocument>.Rejected(operation.OperationId, PushErrorCodes.Invalid, "A push may contain one operation per document.");
+        }
+
+        // P2: decided by the payload alone, so a resend is answered the same way without a receipt.
+        return _options.MaxDocumentBytes is { } max && SizeOf(operation.Document) > max
+            ? PushOutcome<TDocument>.Rejected(operation.OperationId, PushErrorCodes.PayloadTooLarge, $"The document is larger than {max} bytes.")
+            : null;
     }
+
+    // Measured as the UTF-8 length of the fingerprint, which is the document's JSON with DocumentCloner.JsonFingerprint.
+    private long SizeOf(TDocument document) => Encoding.UTF8.GetByteCount(_fingerprint(document));
 
     private PushOutcome<TDocument>? Replay(PushOperation<TDocument> operation) =>
         _receipts.TryGetValue(operation.OperationId, out var receipt)
@@ -704,22 +815,47 @@ public sealed class InMemorySyncServer<TDocument> : ISyncAuthority<TDocument>, I
             return PushOutcome<TDocument>.Rejected(opId, PushErrorCodes.BaseExpired, "The document no longer exists on the server.");
         }
 
+        // ADR-015, A5: only a current reader may change an existing document. This comes before every check that looks at
+        // the stored document or runs application code, so a caller learns nothing about it beyond "forbidden".
+        if (current is not null && !MayRead(context, id))
+        {
+            return PushOutcome<TDocument>.Rejected(opId, PushErrorCodes.Forbidden);
+        }
+
         // A3: application hooks that throw reject this operation only.
         bool permitted;
-        string? invalid;
         try
         {
             permitted = _options.CanWrite is not { } canWrite || canWrite(context, operation, current is null ? null : _clone(current.Document));
-            invalid = permitted ? _options.Validator?.Invoke(context, operation, current is null ? null : _clone(current.Document)) : null;
         }
         catch (Exception failure) when (OperationFailures.IsDeterministic(failure))
         {
             return OperationFailures.Reject<TDocument>(opId, PushErrorCodes.ServerError, failure);
         }
 
-        if (!permitted || (current is not null && !MayRead(context, id)))
+        if (!permitted)
         {
             return PushOutcome<TDocument>.Rejected(opId, PushErrorCodes.Forbidden);
+        }
+
+        if (_options.Rules?.CheckWrite(context, operation) is { } outside)
+        {
+            return outside;
+        }
+
+        if (ReaderChanges.Check(context, operation, current is null || _options.CanChangeReaders is null ? null : _clone(current.Document), current?.Readers, _readers, _options.CanChangeReaders) is { } refused)
+        {
+            return refused;
+        }
+
+        string? invalid;
+        try
+        {
+            invalid = _options.Validator?.Invoke(context, operation, current is null ? null : _clone(current.Document));
+        }
+        catch (Exception failure) when (OperationFailures.IsDeterministic(failure))
+        {
+            return OperationFailures.Reject<TDocument>(opId, PushErrorCodes.ServerError, failure);
         }
 
         if (invalid is { } error)
@@ -897,7 +1033,7 @@ public sealed class InMemorySyncServer<TDocument> : ISyncAuthority<TDocument>, I
 
     // With membership the caller's principal key is bound too: a checkpoint names a position in one principal's view.
     private string ScopeHash(SyncCallContext context) =>
-        (_options.ScopeFingerprint, _options.PrincipalKey) switch
+        (_options.ScopeFingerprint, _principalKey) switch
         {
             (null, null) => string.Empty,
             (var fingerprint, null) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(fingerprint!(context))))[..16],

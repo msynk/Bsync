@@ -13,7 +13,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGES = (
-    "Bsync", "Bsync.Blazor", "Bsync.Server.AspNetCore", "Bsync.Server.PostgreSql",
+    "Bsync", "Bsync.Attachments", "Bsync.Offline", "Bsync.Blazor", "Bsync.Server.AspNetCore", "Bsync.Server.EntityFrameworkCore", "Bsync.Server.PostgreSql",
     "Bsync.Server.SqlServer", "Bsync.Storage.Sqlite",
 )
 REPOSITORY = "https://github.com/msynk/Bsync"

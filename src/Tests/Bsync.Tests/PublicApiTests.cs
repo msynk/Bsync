@@ -14,8 +14,12 @@ public sealed class PublicApiTests
     public static TheoryData<string> Packages() =>
     [
         "Bsync",
+        "Bsync.Attachments",
         "Bsync.Blazor",
+        "Bsync.Maui",
+        "Bsync.Offline",
         "Bsync.Server.AspNetCore",
+        "Bsync.Server.EntityFrameworkCore",
         "Bsync.Server.PostgreSql",
         "Bsync.Server.SqlServer",
         "Bsync.Storage.Sqlite",

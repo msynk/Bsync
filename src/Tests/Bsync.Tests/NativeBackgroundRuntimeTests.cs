@@ -1,11 +1,12 @@
 using Bsync.Client;
+using Bsync.Maui;
 using Bsync.Samples.NativeBackground;
 using Bsync.Storage;
 using Xunit;
 
 namespace Bsync.Tests;
 
-public sealed class NativeBackgroundRuntimeTests
+public sealed class BackgroundSyncRuntimeTests
 {
     private readonly AccountScope _account = new("app", "test", "alice");
     private readonly InMemoryOrchestrationStore _catalog = new();
@@ -53,7 +54,7 @@ public sealed class NativeBackgroundRuntimeTests
         var dispatcher = new BackgroundWorkDispatcher(_catalog);
         Assert.Equal(BackgroundWorkOutcome.Unsupported, await dispatcher.RequestAsync(new(_account, 0, new()), new Unsupported()));
         var opened = 0; var disposed = 0; var effects = 0;
-        var runtime = new NativeBackgroundRuntime((key, _) =>
+        var runtime = new BackgroundSyncRuntime((key, _) =>
         {
             Assert.Equal(_account.StorageKey, key); opened++;
             return Task.FromResult<IBackgroundAccountScope?>(new Scope(_account, dispatcher,
@@ -71,7 +72,7 @@ public sealed class NativeBackgroundRuntimeTests
         var dispatcher = new BackgroundWorkDispatcher(_catalog);
         await dispatcher.RequestAsync(new(_account, 0, new()), new Unsupported());
         var stopped = false; var disposed = false;
-        var runtime = new NativeBackgroundRuntime((_, _) => Task.FromResult<IBackgroundAccountScope?>(new Scope(_account, dispatcher, async ct =>
+        var runtime = new BackgroundSyncRuntime((_, _) => Task.FromResult<IBackgroundAccountScope?>(new Scope(_account, dispatcher, async ct =>
         {
             try { await Task.Delay(Timeout.Infinite, ct); return BackgroundWorkOutcome.Completed; }
             finally { stopped = true; }
@@ -85,7 +86,7 @@ public sealed class NativeBackgroundRuntimeTests
     public async Task AccountOpeningSharesTheWorkerDeadline()
     {
         var stopped = false;
-        var runtime = new NativeBackgroundRuntime(async (_, ct) =>
+        var runtime = new BackgroundSyncRuntime(async (_, ct) =>
         {
             try { await Task.Delay(Timeout.Infinite, ct); return null; }
             finally { stopped = true; }
@@ -100,7 +101,7 @@ public sealed class NativeBackgroundRuntimeTests
         var dispatcher = new BackgroundWorkDispatcher(_catalog);
         await dispatcher.RequestAsync(new(_account, 0, new()), new Unsupported());
         var calls = 0; var disposed = false;
-        var runtime = new NativeBackgroundRuntime((_, _) => Task.FromResult<IBackgroundAccountScope?>(new Scope(new("app", "test", "bob"), dispatcher,
+        var runtime = new BackgroundSyncRuntime((_, _) => Task.FromResult<IBackgroundAccountScope?>(new Scope(new("app", "test", "bob"), dispatcher,
             _ => { calls++; return Task.FromResult(BackgroundWorkOutcome.Completed); }, () => disposed = true)), _ => Task.FromResult<IReadOnlyList<string>>([]));
         Assert.Equal(BackgroundWorkOutcome.Failed, await runtime.RunAsync(_account.StorageKey, TimeSpan.FromSeconds(1), default));
         Assert.True(disposed); Assert.Equal(0, calls);

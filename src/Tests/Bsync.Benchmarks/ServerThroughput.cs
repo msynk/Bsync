@@ -59,6 +59,42 @@ public static class ServerThroughput
         }
     }
 
+    /// <summary>
+    /// P6: "server-alloc sqlserver|postgres "connection string"" pushes 10,000 new documents straight to the authority in
+    /// requests of 500 (after a warm-up of the same size) and prints the bytes the authority allocated per document.
+    /// </summary>
+    public static async Task RunAllocationsAsync(string provider, string connectionString)
+    {
+        await using var database = await TemporaryDatabase.CreateAsync(provider, connectionString);
+        await using var authority = await database.AuthorityAsync();
+        var clock = new HybridLogicalClock("bench");
+
+        async Task<int> PushAsync(int offset)
+        {
+            var pushed = 0;
+            for (var batch = 0; batch < 20; batch++)
+            {
+                var operations = Enumerable.Range(offset + (batch * 500), 500).Select(i =>
+                {
+                    var document = Workload.Document(i);
+                    document.UpdatedAt = clock.Now();
+                    return new Bsync.Protocol.PushOperation<BenchDocument>($"op-{i}", document.Id, null, document);
+                }).ToList();
+                pushed += (await authority.PushAsync(SyncCallContext.Anonymous, new Bsync.Protocol.PushRequest<BenchDocument>(operations))).Outcomes.Count(o => o.Kind == Bsync.Protocol.PushOutcomeKind.Accepted);
+            }
+
+            return pushed;
+        }
+
+        await PushAsync(0); // warm-up: JIT, pools, plans
+        var before = GC.GetTotalAllocatedBytes(precise: true);
+        var timer = Stopwatch.StartNew();
+        var accepted = await PushAsync(100_000);
+        timer.Stop();
+        var allocated = GC.GetTotalAllocatedBytes(precise: true) - before;
+        Console.WriteLine($"provider={provider} accepted={accepted} allocatedPerDocument={allocated / (double)accepted / 1024:0.0}KB elapsed={timer.Elapsed.TotalSeconds:0.00}s ({accepted / timer.Elapsed.TotalSeconds:0} ops/s, one session)");
+    }
+
     private static SyncEngine<BenchDocument> Engine(ISyncAuthority<BenchDocument> authority, SyncCallContext context, string node) =>
         new(new InMemoryLocalStore<BenchDocument>(Workload.Clone), new InProcessTransport<BenchDocument>(authority, context), new HybridLogicalClock(node), Workload.Clone,
             options: new SyncOptions<BenchDocument> { PushBatchSize = 100, PullBatchSize = 500, MaxPushBatches = 10_000, MaxPullPages = 10_000 });

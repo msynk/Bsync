@@ -54,6 +54,18 @@ if (args is ["throughput", var provider, var connection, ..] && provider is "sql
     return;
 }
 
+if (args is ["hints", var streamCount])
+{
+    await HintStreams.RunAsync(int.Parse(streamCount, System.Globalization.CultureInfo.InvariantCulture));
+    return;
+}
+
+if (args is ["server-alloc", var serverProvider, var serverConnection] && serverProvider is "sqlserver" or "postgres")
+{
+    await ServerThroughput.RunAllocationsAsync(serverProvider, serverConnection);
+    return;
+}
+
 if (args is ["push-alloc", var kind, ..])
 {
     await PushAllocations.RunAsync(kind, args.Length > 2 ? int.Parse(args[2], System.Globalization.CultureInfo.InvariantCulture) : 15);

@@ -42,7 +42,7 @@ jobs:
           dotnet test src/Tests/Bsync.Tests.SqliteEncrypted -c Release --logger "trx;LogFileName=encrypted.trx"
       - name: Pack from tagged source
         run: |
-          for p in Bsync Bsync.Blazor Bsync.Server.AspNetCore Bsync.Server.PostgreSql Bsync.Server.SqlServer Bsync.Storage.Sqlite; do
+          for p in Bsync Bsync.Attachments Bsync.Offline Bsync.Blazor Bsync.Server.AspNetCore Bsync.Server.EntityFrameworkCore Bsync.Server.PostgreSql Bsync.Server.SqlServer Bsync.Storage.Sqlite; do
             dotnet pack src/Bsync/$p -c Release -o artifacts/packages || exit 1
           done
       - name: Verify all artifacts and record source, checksums and toolchain

@@ -22,6 +22,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Bsync\Bsync.csproj" />
+    <ProjectReference Include="..\Bsync.Attachments\Bsync.Attachments.csproj" />
   </ItemGroup>
 
   <ItemGroup>

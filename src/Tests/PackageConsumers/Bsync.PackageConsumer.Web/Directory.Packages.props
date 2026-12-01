@@ -5,6 +5,8 @@
   </PropertyGroup>
   <ItemGroup>
     <PackageVersion Include="Bsync" Version="$(BsyncPackageVersion)" />
+    <PackageVersion Include="Bsync.Attachments" Version="$(BsyncPackageVersion)" />
+    <PackageVersion Include="Bsync.Offline" Version="$(BsyncPackageVersion)" />
     <PackageVersion Include="Bsync.Blazor" Version="$(BsyncPackageVersion)" />
     <PackageVersion Include="Bsync.Server.AspNetCore" Version="$(BsyncPackageVersion)" />
     <PackageVersion Include="Bsync.Server.PostgreSql" Version="$(BsyncPackageVersion)" />

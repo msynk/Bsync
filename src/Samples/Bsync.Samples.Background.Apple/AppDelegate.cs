@@ -1,3 +1,4 @@
+using Bsync.Maui;
 using Bsync.Samples.NativeBackground;
 using Foundation;
 using UIKit;
@@ -8,9 +9,9 @@ namespace Bsync.Samples.Background.Apple;
 public sealed class AppDelegate : UIApplicationDelegate
 {
     private HeadlessSampleHost _host = null!;
-    private IosBackgroundScheduler _scheduler = null!;
+    private ProcessingTaskScheduler _scheduler = null!;
     private SampleDownloadRegistration? _downloadRegistration;
-    private IosBackgroundDownloads? _downloads;
+    private UrlSessionBackgroundDownloads? _downloads;
     private readonly SemaphoreSlim _downloadSetup = new(1, 1), _imports = new(1, 1);
     private bool _deleting;
     private Action? _pendingDownloadCompletion;
@@ -41,7 +42,7 @@ public sealed class AppDelegate : UIApplicationDelegate
         try
         {
             await EnsureDownloadsAsync(); await ImportDownloadsAsync();
-            if (NativeBackgroundRuntime.Current is { } runtime) await runtime.ReconcileAsync(TimeSpan.FromSeconds(10), CancellationToken.None);
+            if (BackgroundSyncRuntime.Current is { } runtime) await runtime.ReconcileAsync(TimeSpan.FromSeconds(10), CancellationToken.None);
         }
         catch (Exception) { /* Foreground fallback retries retained work on the next activation. */ }
     }

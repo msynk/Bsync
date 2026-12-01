@@ -59,6 +59,15 @@ public sealed class SyncOptions<TDocument>
     public Func<TDocument, CancellationToken, ValueTask<bool>>? ReadyToPush { get; init; }
 
     /// <summary>
+    /// Brings a document stored by an older version of the app to the current shape (C5), applied lazily: to every
+    /// document the engine returns from the store and to every pending document before it is pushed.
+    /// <see cref="SyncEngine{TDocument}.UpgradeStoredAsync"/> rewrites the store in pages. It must be pure and idempotent
+    /// (an upgraded document passes through unchanged); read members the new type dropped from a
+    /// <c>[JsonExtensionData]</c> bag with <c>DocumentUpgrade.TryTake</c>. Default: none.
+    /// </summary>
+    public Func<TDocument, TDocument>? Upgrade { get; init; }
+
+    /// <summary>
     /// Whether writes the server rejected with <c>clock-skew</c> are re-stamped and sent again once the server's time is
     /// known (ADR-017 part 2). Their timestamps never left this device, so the clock is moved back and they get new,
     /// acceptable timestamps in their original order. Default <see langword="true"/>. Turn it off if the application

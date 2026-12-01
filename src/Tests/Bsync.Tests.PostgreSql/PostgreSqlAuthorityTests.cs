@@ -30,7 +30,8 @@ public sealed class PostgreSqlAuthorityTests : IAsyncLifetime
     {
         await using var authority = await _database.AuthorityAsync();
         var tenant = new SyncCallContext(new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, "u")], "test")), "tenant-a");
-        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider();
+        // Receipts are aged by the database's clock (P5), so the test's time starts at the real time.
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UtcNow);
         var retention = new SyncRetention(new SyncRetentionOptions { MaxOfflineHorizon = TimeSpan.FromDays(45), TimeProvider = time }, [authority]);
         foreach (var context in new[] { SyncCallContext.Anonymous, tenant })
         {
@@ -268,6 +269,158 @@ public sealed class PostgreSqlAuthorityTests : IAsyncLifetime
         Assert.Equal("default", commit.Scope);
     }
 
+    [Fact(DisplayName = "P7: a publication in a caller's transaction is announced on the same instance once it commits; a throwing subscriber stops nothing")]
+    public async Task CallerTransactionPublicationHintsSameInstance()
+    {
+        await using var authority = await _database.AuthorityAsync();
+        var heard = new System.Collections.Concurrent.ConcurrentQueue<AuthorityCommit>();
+        authority.Committed += _ => throw new InvalidOperationException("a broken subscriber");
+        authority.Committed += heard.Enqueue;
+        await Task.Delay(500); // let the listener connect
+
+        await using (var connection = await _database.DataSource.OpenConnectionAsync())
+        await using (var transaction = await connection.BeginTransactionAsync())
+        {
+            await authority.UpsertAsync("tenant", new Note { Id = "p1", Title = "x" }, transaction);
+            await Task.Delay(300);
+            Assert.Empty(heard); // not before the caller commits
+            await transaction.CommitAsync();
+        }
+
+        await WaitUntilAsync(() => heard.Any(c => c.Scope == "tenant"));
+        await authority.UpsertAsync("tenant", new Note { Id = "p2", Title = "y" }); // the listener survived the broken subscriber
+        authority.NotifyCommitted(new AuthorityCommit("bridged", []));
+        await WaitUntilAsync(() => heard.Count(c => c.Scope == "tenant") >= 2 && heard.Any(c => c.Scope == "bridged"));
+    }
+
+    [Fact(DisplayName = "P2: a document above MaxDocumentBytes is rejected with payload-too-large; a pull page ends at MaxPageBytes with hasMore")]
+    public async Task SizeLimits()
+    {
+        await using var authority = await _database.AuthorityAsync(configure: o => new()
+        {
+            DataSource = o.DataSource,
+            DocumentType = o.DocumentType,
+            Collection = o.Collection,
+            PhysicalClock = o.PhysicalClock,
+            MaxDocumentBytes = 4_000,
+            MaxPageBytes = 5_000,
+        });
+        Note Sized(string id, int length) => new() { Id = id, Title = new string('x', length), UpdatedAt = new HlcTimestamp(SystemPhysicalClock.Instance.NowMilliseconds(), 0, "n") };
+
+        var outcomes = (await authority.PushAsync(SyncCallContext.Anonymous, new PushRequest<Note>(
+        [
+            new PushOperation<Note>("o1", "big", null, Sized("big", 5_000)),
+            new PushOperation<Note>("o2", "a", null, Sized("a", 3_000)),
+            new PushOperation<Note>("o3", "b", null, Sized("b", 3_000)),
+        ]))).Outcomes;
+        var first = await authority.PullAsync(SyncCallContext.Anonymous, new PullRequest(Checkpoint.Start, 100));
+        var second = await authority.PullAsync(SyncCallContext.Anonymous, new PullRequest(first.Checkpoint, 100));
+
+        Assert.Equal((PushOutcomeKind.Rejected, PushErrorCodes.PayloadTooLarge), (outcomes[0].Kind, outcomes[0].ErrorCode));
+        Assert.Equal([PushOutcomeKind.Accepted, PushOutcomeKind.Accepted], outcomes.Skip(1).Select(o => o.Kind));
+        Assert.Equal(["a"], first.Changes.Select(c => c.Document.Id));
+        Assert.True(first.HasMore);
+        Assert.Equal(["b"], second.Changes.Select(c => c.Document.Id));
+        Assert.False(second.HasMore);
+    }
+
+    [Fact(DisplayName = "P4 C10: retention samples live in the database, so a restarted service purges on schedule; only one instance purges at a time")]
+    public async Task DurableRetention()
+    {
+        await using var authority = await _database.AuthorityAsync();
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UtcNow);
+        SyncRetention Service() => new(new SyncRetentionOptions { MaxOfflineHorizon = TimeSpan.FromDays(45), TimeProvider = time }, [authority]);
+        var writer = Replica(authority, "w");
+        await writer.Engine.WriteAsync(new Note { Id = "gone", UpdatedAt = new HlcTimestamp(SystemPhysicalClock.Instance.NowMilliseconds(), 0, "n") });
+        await writer.Engine.SyncAsync();
+        await writer.Engine.DeleteAsync("gone");
+        await writer.Engine.SyncAsync();
+
+        Assert.Equal((0, 0), await Service().RunOnceAsync()); // records the head
+        time.Advance(TimeSpan.FromDays(46));
+
+        await using (var lease = await authority.TryAcquireRetentionLeaseAsync())
+        {
+            Assert.NotNull(lease);
+            Assert.Equal((0, 0), await Service().RunOnceAsync()); // another instance holds the lease: nothing happens
+        }
+
+        Assert.Equal((1, 2), await Service().RunOnceAsync()); // a new service (a restart) still knows the old head
+        Assert.Equal(2, (await authority.PullAsync(SyncCallContext.Anonymous, new PullRequest(Checkpoint.Start, 10))).RetentionHorizon);
+    }
+
+    [Fact(DisplayName = "P6: a new epoch is swapped in one step and every pull reads it with its page")]
+    public async Task EpochSwapsAtomically()
+    {
+        await using var authority = await _database.AuthorityAsync();
+        await using var other = await _database.AuthorityAsync();
+        var before = authority.Epoch;
+
+        await other.BeginNewEpochAsync(10);
+        Assert.NotEqual(before, other.Epoch);
+        Assert.False(string.IsNullOrEmpty(other.Epoch));
+        var page = await authority.PullAsync(SyncCallContext.Anonymous, new PullRequest(Checkpoint.Start, 10));
+
+        Assert.Equal(other.Epoch, authority.Epoch); // read in the pull's own snapshot
+        Assert.StartsWith(other.Epoch, page.Checkpoint.Value!);
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (!condition())
+        {
+            Assert.True(DateTime.UtcNow < deadline, "Timed out waiting for the condition.");
+            await Task.Delay(50);
+        }
+    }
+
+    [Fact(DisplayName = "O1: a push records its lock wait, and a pull how far it left the caller behind the feed head")]
+    public async Task AuthorityMetricsAreRecorded()
+    {
+        var waits = new System.Collections.Concurrent.ConcurrentQueue<double>();
+        var behind = new System.Collections.Concurrent.ConcurrentQueue<long>();
+        using var listener = new System.Diagnostics.Metrics.MeterListener();
+        listener.InstrumentPublished = (instrument, meters) =>
+        {
+            if (instrument.Meter.Name == "Bsync" && instrument.Name is "bsync.authority.push.lock_wait" or "bsync.authority.pull.versions_behind")
+            {
+                meters.EnableMeasurementEvents(instrument);
+            }
+        };
+        listener.SetMeasurementEventCallback<double>((_, value, _, _) => waits.Enqueue(value));
+        listener.SetMeasurementEventCallback<long>((_, value, _, _) => behind.Enqueue(value));
+        listener.Start();
+        await using var authority = await _database.AuthorityAsync();
+        var stamp = new HlcTimestamp(SystemPhysicalClock.Instance.NowMilliseconds(), 0, "n");
+
+        await authority.PushAsync(SyncCallContext.Anonymous, new PushRequest<Note>(
+            [.. Enumerable.Range(0, 3).Select(i => new PushOperation<Note>($"o{i}", $"n{i}", null, new Note { Id = $"n{i}", UpdatedAt = stamp }))]));
+        await authority.PullAsync(SyncCallContext.Anonymous, new PullRequest(Checkpoint.Start, 1));
+
+        Assert.NotEmpty(waits);
+        Assert.Contains(2L, behind); // one of three versions pulled
+    }
+
+    [Fact(DisplayName = "O2: feed states report the head, horizon and kept receipts of every scope")]
+    public async Task FeedStates()
+    {
+        await using var authority = await _database.AuthorityAsync();
+        var stamp = new HlcTimestamp(SystemPhysicalClock.Instance.NowMilliseconds(), 0, "n");
+        var operations = 0;
+        Task Push(string scope, string id, long? baseVersion) => authority.PushAsync(
+            new SyncCallContext(new System.Security.Claims.ClaimsPrincipal(), scope),
+            new PushRequest<Note>([new PushOperation<Note>($"op-{++operations}", id, baseVersion, new Note { Id = id, UpdatedAt = stamp })]));
+        await Push("team-1", "a", null);
+        await Push("team-1", "a", null); // a second create of the same id (another operation) conflicts
+        await Push("team-2", "b", null);
+
+        var states = (await ((ISyncAdministration)authority).GetFeedStatesAsync()).ToDictionary(s => s.Scope);
+
+        Assert.Equal((1L, 1L, 1L, 0L), (states["team-1"].Head, states["team-1"].Accepted, states["team-1"].Conflicts, states["team-1"].Rejections));
+        Assert.Equal((1L, 0L), (states["team-2"].Head, states["team-2"].PurgedThrough));
+    }
+
     [Fact(DisplayName = "I17: a database with a newer schema is refused and left untouched")]
     public async Task NewerSchemaRefused()
     {
@@ -338,7 +491,7 @@ public sealed class PostgreSqlAuthorityTests : IAsyncLifetime
         await using var transaction = await slow.BeginTransactionAsync();
         await using (var take = new NpgsqlCommand(
             "SELECT sequence FROM bs_feeds WHERE collection = 'notes' AND scope = 'default' FOR UPDATE; " +
-            "INSERT INTO bs_documents (collection, scope, id, id_key, version, deleted, document) VALUES ('notes', 'default', 'slow', '\x0073006c006f0077'::bytea, 2, false, '{\"Id\":\"slow\",\"UpdatedAt\":\"000000000001000:000000:n\",\"Deleted\":false,\"Title\":\"\",\"Body\":\"\"}'); " +
+            "INSERT INTO bs_documents (feed_id, id, id_key, version, deleted, document) SELECT feed_id, 'slow', '\x0073006c006f0077'::bytea, 2, false,'{\"Id\":\"slow\",\"UpdatedAt\":\"000000000001000:000000:n\",\"Deleted\":false,\"Title\":\"\",\"Body\":\"\"}' FROM bs_feeds WHERE collection = 'notes' AND scope = 'default'; " +
             "UPDATE bs_feeds SET sequence = 2 WHERE collection = 'notes' AND scope = 'default';", slow, transaction))
         {
             await take.ExecuteNonQueryAsync();

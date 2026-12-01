@@ -10,6 +10,7 @@ namespace Bsync.Blazor.IndexedDb;
 [JsonSerializable(typeof(List<IdbCommitEntry>))]
 [JsonSerializable(typeof(IdbMetaUpdate))]
 [JsonSerializable(typeof(IdbRead))]
+[JsonSerializable(typeof(IdbCommitResult))]
 [JsonSerializable(typeof(IdbMeta))]
 [JsonSerializable(typeof(List<IdbRecord>))]
 [JsonSerializable(typeof(List<string>))]

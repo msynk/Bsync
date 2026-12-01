@@ -49,6 +49,8 @@ jobs:
         shell: pwsh
         run: dotnet build src/Samples/Bsync.Samples.NativeBackground -t:InstallAndroidDependencies -p:NativeBackgroundTarget=net10.0-android "-p:AndroidSdkDirectory=$env:ANDROID_HOME" "-p:JavaSdkDirectory=$env:JAVA_HOME" -p:AcceptAndroidSdkLicenses=True
       # Compilation cannot establish OS delivery, protected-key behavior or background entitlements.
+      - name: Build the Bsync.Maui package for the platform (E4)
+        run: dotnet build src/Bsync/Bsync.Maui -c Release -p:BsyncMauiPlatforms=true -f ${{ matrix.target }}
       - run: dotnet build src/Samples/Bsync.Samples.NativeBackground -c Release -p:NativeBackgroundTarget=${{ matrix.target }}
       - name: Build complete Android reference host
         if: matrix.workload == 'android'

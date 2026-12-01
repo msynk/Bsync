@@ -133,6 +133,28 @@ The Tasks sample is the worked example: access rules and the GC job in
 
 A document whose content is not yet on the device stays readable; show the attachment as unavailable.
 
+#### Device setup (D7)
+
+`Attachments` is the whole device side in one object; open it per signed-in account and dispose it at sign-out:
+
+```csharp
+var files = await BrowserAttachments.OpenAsync(js, account, authenticatedHttpClient);        // browser
+// var files = await SqliteAttachments.OpenAsync(folder, account, authenticatedHttpClient); // native
+
+var photo = await files.ImportAsync(stream, "photo.jpg", "image/jpeg");   // verified, pinned
+await notes.SaveAsync(note with { Attachments = [photo] });
+
+// In the collection's options: a note is pushed only once the server holds its files.
+options with { EngineOptions = new SyncOptions<Note> { ReadyToPush = files.ReadyToPush<Note>(n => n.Attachments) } }
+
+await files.EnsureLocalAsync(photo);                // on another device: download (resumes)
+await using var bytes = await files.OpenAsync(photo);
+await files.ReleaseAcceptedAsync(note.Attachments, await notes.GetItemStatusAsync(note.Id));   // after acceptance
+await files.RunMaintenanceAsync(TimeSpan.FromSeconds(10));                                      // now and then
+```
+
+The pieces below (`ManagedBlobCache`, `BlobTransferManager`, `HttpBlobTransfer`) stay available for custom hosts.
+
 #### Server setup
 
 ```csharp
@@ -408,8 +430,10 @@ replay. Lock and upgrade contracts: ADR-027.
 - **Provision** in the foreground under exclusive setup ownership: generate 32 random bytes, durably record the key
   reference, then store the key. Never overwrite an entry; a missing key is not permission to create a new database.
 
-**MAUI:** the sample's [`ProtectedLocalKeys`](../src/Samples/Bsync.Samples.Hybrid.Maui/ProtectedLocalKeys.cs) reads an
-exact key from `ISecureStorage` (stored under `ProtectedLocalKeys.StorageName(reference)`). Do not use the older
+**MAUI:** `Bsync.Maui`'s `SecureStorageLocalKeys(SecureStorage.Default.GetAsync, SecureStorage.Default.SetAsync)` reads an
+exact key from secure storage (stored under `SecureStorageLocalKeys.StorageName(reference)`, the name the 0.5 sample
+used) and `ProvisionAsync(reference)` creates one in the foreground; a locked device reads as unavailable, which defers
+background work instead of failing it. Do not use the older
 `SecureReplicaKeys.GetOrCreateAsync` to reopen existing encrypted storage. Locked-device behavior is unverified.
 
 **Browser:** the Notes PWA's *Offline unlock example* opens an encrypted notebook with a user-held 32-byte recovery
@@ -461,9 +485,9 @@ plan name. Monitor `bsync.maintenance.runs{bsync.outcome}`. Design: ADR-029.
 
 ### MAUI and native background
 
-Use the MAUI recipe for lifecycle-aware sync in a MAUI app, and the native background samples when sync or transfers
+Use the MAUI recipe for lifecycle-aware sync in a MAUI app, and the `Bsync.Maui` package (E4) when sync or transfers
 must continue in the background. **Native background execution has not been verified on physical Android or Apple
-devices; treat it as sample code** (E4, E6, R7).
+devices: the package is Build-only (it compiles for Android, iOS and Mac Catalyst) until device runs qualify it** (E6, R7).
 
 #### .NET MAUI recipe
 
@@ -473,11 +497,11 @@ Bsync ships no MAUI package. Copy [`MauiSync.cs`](../src/Samples/Bsync.Samples.H
 |---|---|
 | `UseMauiLifecycle()` / `MauiSync.AttachAsync(session)` | Sync when internet returns, pause when windows stop, resume and sync when they return. |
 | `MauiSync.RunInBackgroundAsync(session, account, budget)` | One budgeted sync for a WorkManager or BGTaskScheduler task; report `SyncResult.HasRemainingWork` to the scheduler. |
-| `ProtectedLocalKeys.AcquireAsync(reference)` | Reads an existing versioned key (see above). |
+| `SecureStorageLocalKeys.AcquireAsync(reference)` (`Bsync.Maui`) | Reads an existing versioned key (see above). |
 
 ```csharp
 builder.Services.AddLocalSyncCollection<Note>(_ => new SyncSessionOptions<Note> { /* ... */ }.UseMauiLifecycle());
-using var key = await new ProtectedLocalKeys(SecureStorage.Default).AcquireAsync(keyReference);
+using var key = await new SecureStorageLocalKeys(SecureStorage.Default.GetAsync).AcquireAsync(keyReference);
 var result = await MauiSync.RunInBackgroundAsync(session, account, TimeSpan.FromSeconds(25));
 ```
 
@@ -490,12 +514,14 @@ means a host accepted it, not that it ran. OS workers and the foreground fallbac
 `RunAsync(account, budget, execute)`, whose callback opens a fresh account scope, gets keys and credentials and does
 bounded work. An execution lease and generation fence stop competing or stale runners.
 
-The unpackaged samples [`Bsync.Samples.NativeBackground`](../src/Samples/Bsync.Samples.NativeBackground),
+The `Bsync.Maui` package holds the runtime, schedulers and downloads; it builds its Android, iOS and Mac Catalyst targets
+with `-p:BsyncMauiPlatforms=true` on a host with those workloads (only `net10.0` otherwise). The samples
+[`Bsync.Samples.NativeBackground`](../src/Samples/Bsync.Samples.NativeBackground),
 [`Bsync.Samples.Background.Android`](../src/Samples/Bsync.Samples.Background.Android) and
-[`Bsync.Samples.Background.Apple`](../src/Samples/Bsync.Samples.Background.Apple) build with
+[`Bsync.Samples.Background.Apple`](../src/Samples/Bsync.Samples.Background.Apple) use it and build with
 `-p:NativeBackgroundTarget=net10.0-android` or `net10.0-ios` on an equipped host, or via the manually dispatched
 `.github/workflows/native-background.yml`. At bootstrap, including headless relaunch, configure
-`NativeBackgroundRuntime.Current` with:
+`BackgroundSyncRuntime.Current` with:
 
 - an account resolver that reads the durable catalog, refuses deleted or signed-out accounts, takes the account
   lifetime lock and opens a **fresh** scope with existing keys (never create a key headlessly);
@@ -504,22 +530,27 @@ The unpackaged samples [`Bsync.Samples.NativeBackground`](../src/Samples/Bsync.S
 Persist work before requesting the dispatcher, and call `runtime.ReconcileAsync(TimeSpan.FromSeconds(25), stopToken)`
 on every foreground/resume: OS delivery is never guaranteed.
 
-**Android:** `AndroidBackgroundScheduler(applicationContext)` schedules unique work `bsync/{Account.StorageKey}` with
-constraints and backoff. Configure the runtime in `Application.OnCreate`, keep the worker's Java name across upgrades,
-allow the WorkManager initializer (never initialize twice), declare `INTERNET` and `ACCESS_NETWORK_STATE`, and call
-`scheduler.CancelAsync(account)` during account deletion.
+**Android:** `WorkManagerScheduler(applicationContext)` schedules unique work `bsync/{Account.StorageKey}` with
+constraints and backoff, run by `BsyncSyncWorker` (Java name `dev.bsync.maui.BsyncSyncWorker`, stable across versions;
+the 0.5 sample's `com.bsync.samples.background.AccountSyncWorker` jobs are not picked up). Configure the runtime in
+`Application.OnCreate`, allow the WorkManager initializer (never initialize twice), declare `INTERNET` and
+`ACCESS_NETWORK_STATE`, and call `scheduler.CancelAsync(account)` during account deletion. A locked key or any
+unfinished run is retried with backoff. For long transfers set `WorkManagerScheduler.ForegroundNotification`: requests
+with priority 1 or more then run as long-running work in a `dataSync` foreground service (declare `FOREGROUND_SERVICE`,
+`FOREGROUND_SERVICE_DATA_SYNC`, `POST_NOTIFICATIONS` and WorkManager's `SystemForegroundService` with
+`foregroundServiceType="dataSync"`) with `ForegroundBudget` (nine minutes) per run.
 
 **iOS/iPadOS:** list your identifier in `BGTaskSchedulerPermittedIdentifiers`, add `processing` to
-`UIBackgroundModes`, and register one `IosBackgroundScheduler(identifier)` before launch completes (including headless
-launches). `EarliestBeginDate` is a hint. Locked-key availability depends on your keychain policy; return
+`UIBackgroundModes`, and register one `ProcessingTaskScheduler(identifier)` before launch completes (including headless
+launches; Mac Catalyst the same). `EarliestBeginDate` is a hint. Locked-key availability depends on your keychain policy; return
 KeyUnavailable and keep work, never prompt headlessly.
 
 #### iOS background downloads (opt-in)
 
-`IosBackgroundDownloads` with a per-account `BackgroundDownloadInbox` downloads large files through a background
+`UrlSessionBackgroundDownloads` with a per-account `BackgroundDownloadInbox` downloads large files through a background
 URLSession. Background uploads are not supported.
 
-1. On **every** launch, construct one inbox and one `IosBackgroundDownloads` per active account from the durable catalog.
+1. On **every** launch, construct one inbox and one `UrlSessionBackgroundDownloads` per active account from the durable catalog.
 2. `inbox.PrepareAsync(hash, size, pinOwner)`, get a presigned GET ticket from the server, then
    `downloads.ResumeAsync(id, ticket)`. Never give the OS session bearer tokens or cookies.
 3. In `HandleEventsForBackgroundUrl`, route the exact identifier and call `downloads.HandleEvents(completionHandler)`.
@@ -534,8 +565,8 @@ where plaintext OS temporary files are forbidden.
 
 Before claiming device support, run OS-delivered jobs, kill and relaunch, expiry mid-upload, foreground overlap,
 locked keys, revoked credentials, connectivity changes and long postponement, asserting that work stays pending after
-every deferral; record simulator and hardware results separately. `python scripts/check_native_bindings.py android|ios`
-only compiles the platform sources against reference assemblies.
+every deferral; record simulator and hardware results separately. `python scripts/check_native_bindings.py android|ios|maccatalyst`
+only compiles `Bsync.Maui` for the platform.
 
 ---
 
@@ -583,9 +614,13 @@ retries). Override the logger with `SyncSessionOptions.Logger`.
 |---|---|---|
 | `bsync.server.requests` | `bsync.collection`, `bsync.endpoint` (`pull`, `push`, `hints`), `bsync.result` | Every protocol request. |
 | `bsync.server.push.operations` | `bsync.collection`, `bsync.outcome`, `bsync.duplicate` | Operations decided. |
-| `bsync.server.request.duration` (s, histogram) | `bsync.collection`, `bsync.endpoint` (`pull`, `push`, `pull-batch`), `bsync.result` | Latency of each request and of each batch part (`canceled` when the client went away). |
+| `bsync.server.request.duration` (s, histogram) | `bsync.collection`, `bsync.endpoint` (`pull`, `push`, `pull-batch`, `push-batch`, `stream`), `bsync.result` | Latency of each request and of each batch part (`canceled` when the client went away). |
 | `bsync.server.hints.subscribers` (up-down) | `bsync.collection` (`*` for a group's multiplexed stream) | Open hint streams. |
 | `bsync.server.blob.bytes`, `bsync.server.blob.requests` | `bsync.direction`, `bsync.endpoint`, `bsync.result` | Blob traffic through the server (presigned traffic excluded). |
+| `bsync.server.push.repeated_unavailable` | `bsync.collection` | A push answered 503 again for the same operations: a replica stuck resending it; logged as `SyncPushRepeatedlyUnavailable` at the third failure. |
+| `bsync.authority.push.lock_wait` (s, histogram; meter `Bsync`) | `db.system` (`postgresql`, `mssql`) | Time to take the feed lock and load a push's rows: feed contention. |
+| `bsync.authority.pull.versions_behind` (histogram; meter `Bsync`) | `db.system` | Versions of its feed a caller still had to pull after a page: replication lag. |
+| `bsync.authority.operation_failures` (meter `Bsync`) | `error.type` (`server-error`, `invalid-document`) | Operations rejected because application code or a stored document failed (A3): poison operations. |
 
 Logs: `SyncRequestRefused` (1; Information for 4xx, Warning for 5xx) and `SyncAuthorityFailed` (2, Error; the client
 gets a retryable `503 unavailable`).
@@ -632,7 +667,10 @@ so filter by operation and never sum them (ADR-030 to ADR-034).
 - `bsync.push.operations{outcome="rejected"}` by `error.type` (validation, permission, `clock-skew`).
 - `bsync.conflicts{decision="defer"}` and `bsync.issues`: decisions waiting for users.
 - `bsync.resets` by reason: expected after a restore or permission change, suspicious otherwise.
-- `bsync.server.requests{result="unavailable"}` with `SyncAuthorityFailed` logs.
+- `bsync.server.requests{result="unavailable"}` with `SyncAuthorityFailed` logs, and
+  `bsync.server.push.repeated_unavailable` for replicas stuck behind them.
+- `bsync.authority.push.lock_wait` p95 rising: writers of one feed (tenant) contend; `bsync.authority.operation_failures`
+  above zero: a hook, handler or stored document is broken.
 - `bsync.blob.transfers{result="corrupt"}` or `bsync.server.blob.requests{result="blob-hash-mismatch"}`.
 - `bsync.transfer.backlog` and `bsync.cache.capacity_refusals` rising (caches filling, B4).
 
@@ -658,7 +696,13 @@ version (continue above a **version floor**), and keep the receipts in the backu
 Replicas keep unsynchronized edits and kept conflicts; a replayed upload is answered from its receipt. Clean copies of
 documents created after the backup are hidden as `MissingAfterReset`, not deleted. The floor also applies to feeds
 first created after the restore (on PostgreSQL from 0.6.0, stored as `version_floor` in `bs_meta`; earlier PostgreSQL
-versions restarted such feeds at version 1). Scripted restore drills are planned (O6).
+versions restarted such feeds at version 1).
+
+The drills `PostgreSqlRestoreDrillTests` (with `pg_dump -Fc` and `pg_restore` into a new database) and
+`SqlServerRestoreDrillTests` (`BACKUP DATABASE … COPY_ONLY` and `RESTORE … WITH REPLACE` through the server's own
+backup folder) run this procedure end to end in CI (O6): a write after the backup is lost, a replica that saw it resets
+and hides it, an offline edit made before the restore is uploaded and accepted, and its version is above the floor.
+Use them as the script for your own drill: replace the test database with a copy of production.
 
 #### 2. Retention of tombstones and receipts
 
@@ -693,7 +737,20 @@ holds user data: protect it and delete it when support is done.
 #### 5. Lost browser storage
 
 If the browser evicts IndexedDB or the user clears site data, the replica repopulates from the server, but
-**unsynchronized work is lost**. Call `IndexedDbLocalStore.RequestPersistenceAsync()` to make eviction less likely.
+**unsynchronized work is lost**. The browser registration asks for persistent storage when it opens a replica and, after
+a refusal, again every `PersistenceRetryInterval` (one hour), because browsers grant it later (Chromium once the site is
+installed or used often; Firefox asks the user). `SyncStatus.PersistentStorage` reports the answer, `SyncStatus.Storage`
+the browser's estimate of use and quota, and `SyncStatus.StorageNearlyFull` turns on at `StorageWarningFraction` (80 %)
+of the quota (E3). Show them, and sync and free space before the quota runs out.
+
+- **Safari and other WebKit browsers** delete all script-writable storage of a site the user has not interacted with
+  for seven days of browser use, unless the site is installed to the home screen (a web app). A replica left alone that
+  long loses whatever it had not pushed. Ask iOS and macOS users to install the app, and keep work small and pushed.
+- **Private windows** discard storage when they close; quotas there are small.
+- **Sync is foreground-only in browsers** (E5). Timers are throttled or frozen in background tabs and nothing runs once
+  every tab is closed. The session syncs again when a tab becomes visible or the network returns. Background Sync
+  (`SyncManager`) exists only in Chromium and runs a service worker, not the .NET runtime, so Bsync does not use it;
+  a service worker could at most wake an open tab. Native hosts schedule background work instead (`Bsync.Maui`, E4).
 
 #### 6. A stuck queue
 
@@ -717,6 +774,21 @@ repeated `SyncAuthorityFailed` logs (A3).
   `SchemaId = "notes-v2"`, and drop `notes-v1` when old clients are gone (they stop with `upgrade-required`).
 - Keep documents JSON-compatible (`[JsonPropertyName]`, `[JsonExtensionData]`, `DocumentUpgrade.TryTake` in
   `IJsonOnDeserialized`) and drain upload queues before changing a shape.
+- **Schema histories (C5):** describe each shape change once and let the server serve every client in its own shape:
+
+  ```csharp
+  var notes = new SyncSchemaMigrations("notes-v2",
+  [
+      SyncSchemaMigration.KeepingUnknown("notes-v1", "notes-v2",
+          up: d => { d["Heading"] = d["Title"]?.DeepClone(); d.Remove("Title"); },
+          down: d => { d["Title"] = d["Heading"]?.DeepClone(); d.Remove("Heading"); d.Remove("Done"); }),
+  ]);
+  app.MapBsync(schemas => new SyncEndpointOptions { SupportedSchemas = schemas, Migrations = [notes], ResolveScope = … });
+  ```
+
+  Stored documents stay in the current shape; a version 1 client's edit keeps `Done`, which it does not know. On the
+  device, `SyncOptions.Upgrade` converts what an older app stored on read and before push, and
+  `engine.UpgradeStoredAsync(after)` rewrites the replica in pages when convenient.
 
 #### 8. Capacity (SQL Server)
 
@@ -725,7 +797,62 @@ take no feed lock. Storage is one row per document, a receipt per accepted opera
 one `bsync.document_access` row per principal per document with read membership. Watch page latch waits on
 `bsync.feeds` when one feed takes most writes. Measured figures are in the benchmark section of this guide.
 
-#### 9. Production checklist
+#### Operator API (O2)
+
+`app.MapBsyncAdmin(replicaAudit).RequireAuthorization("operators")` maps, under `sync/admin`:
+
+| Route | Answer |
+|---|---|
+| `GET collections` | Per collection: epoch, and per scope the head version, the retention horizon and the kept receipts (accepted, conflicts, rejections). Rejections per scope rising point at a validator or handler refusing a client. |
+| `POST epoch` `{ "versionFloor": n }` | Starts a new epoch on every collection's authority (the restore procedure above). |
+| `GET replicas/{replica}` | That replica's acknowledged checkpoints. |
+| `GET replicas?quietSince=2026-11-01T00:00:00Z` | Replicas whose last acknowledgement is older: devices that stopped syncing. |
+
+It reaches every tenant: never map it without an operator policy.
+
+#### 9. Rate limits and quotas (O4)
+
+The route group that `MapSyncCollection` or `MapSyncCollections` returns takes ASP.NET Core's rate limiter. Partition by
+what you want to protect: the scope (a tenant's share of the database) and the principal (one device or user that
+misbehaves). Push and pull are cheap to retry, so answer limits with `429` and a `Retry-After`; the replica backs off
+and resends the same operation ids, so nothing is lost or applied twice.
+
+```csharp
+builder.Services.AddRateLimiter(limits =>
+{
+    limits.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    limits.OnRejected = (context, _) =>
+    {
+        context.HttpContext.Response.Headers.RetryAfter = "5";
+        return ValueTask.CompletedTask;
+    };
+
+    // Per tenant: 600 requests a minute shared by all of a tenant's devices.
+    limits.AddPolicy("bsync-tenant", http => RateLimitPartition.GetSlidingWindowLimiter(
+        http.User.FindFirst("tenant")?.Value ?? "anonymous",
+        _ => new SlidingWindowRateLimiterOptions { PermitLimit = 600, Window = TimeSpan.FromMinutes(1), SegmentsPerWindow = 6 }));
+
+    // Per user: 10 requests a second, bursts of 40.
+    limits.AddPolicy("bsync-user", http => RateLimitPartition.GetTokenBucketLimiter(
+        http.User.Identity?.Name ?? http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+        _ => new TokenBucketRateLimiterOptions { TokenLimit = 40, TokensPerPeriod = 10, ReplenishmentPeriod = TimeSpan.FromSeconds(1) }));
+});
+
+app.UseRateLimiter();
+app.MapSyncCollections(options, group => group.Add("notes", authority, json))
+   .RequireRateLimiting("bsync-tenant")
+   .RequireRateLimiting("bsync-user");
+```
+
+- Hint streams (`/hints`) are long-lived: limit how many a principal may hold open with a concurrency limiter on that
+  route, and keep `MaxHintStreamLifetime` so each reconnect is authorized again.
+- Quotas on size come from the protocol limits: `MaxOperationsPerPush`, `MaxRequestBodyBytes`, `MaxDocumentBytes` and
+  `MaxPageBytes` (P2). A quota on the number of documents per tenant belongs in a `Validator` or `CanWrite` hook that
+  rejects with your own error code (the replica parks the write and shows it).
+- Watch `bsync.server.requests{result="rate-limited"}`, if your rejection handler writes a problem body with that code,
+  or the rate limiter's own metrics (`aspnetcore.rate_limiting.*`).
+
+#### 10. Production checklist
 
 - A database authority (PostgreSQL or SQL Server). `InMemorySyncServer` and `ScopedAuthority` are for tests, samples
   and in-process hosting: they keep everything in memory forever and sort whole collections under one lock (P8).
@@ -747,7 +874,7 @@ publishing is always a separate, explicitly authorized step.
 3. Commit, complete the qualification runs (including package consumers), and create a protected `v<version>` tag.
    Never reuse or move a tag.
 4. Run `.github/workflows/release.yml` on the tag. It checks clean source and version metadata, tests core and
-   encrypted SQLite, packs the six packages (`Bsync`, `Bsync.Blazor`, `Bsync.Server.AspNetCore`,
+   encrypted SQLite, packs the nine portable packages (`Bsync`, `Bsync.Attachments`, `Bsync.Offline`, `Bsync.Blazor`, `Bsync.Server.AspNetCore`, `Bsync.Server.EntityFrameworkCore`,
    `Bsync.Server.PostgreSql`, `Bsync.Server.SqlServer`, `Bsync.Storage.Sqlite`), verifies provenance and runs
    package-only conformance and web smoke tests.
 5. Review the `release-candidate` (packages, symbols, `provenance.json`) and `release-test-evidence` artifacts.
@@ -759,7 +886,7 @@ The ten-consecutive-green-runs gate on Windows, Linux and macOS is not yet met (
 #### Provenance rules
 
 - **Never repack changed bytes under a published version**; use a new version or preview suffix.
-- `scripts/release.py manifest` verifies all six `.nupkg`/`.snupkg` pairs, rejects mixed feeds and records whether
+- `scripts/release.py manifest` verifies all nine `.nupkg`/`.snupkg` pairs, rejects mixed feeds and records whether
   the tree was dirty.
 - `Bsync.PackageVerifier` checks each DLL/PDB pair, Source Link repository/commit and embedded-source checksums, and
   writes `symbols-verification.json`. Release candidates also pass `--verify-sources`, which compares checksums with
@@ -773,7 +900,7 @@ re-read).
 
 ```powershell
 python -m unittest discover -s scripts -p 'test_*.py' -v
-# Repeat for each of the six packages listed in scripts/release.py:
+# Repeat for each of the nine packages listed in scripts/release.py:
 dotnet pack src/Bsync/Bsync -c Release -o artifacts/packages -p:VersionSuffix=local.1 -p:ContinuousIntegrationBuild=true
 python scripts/release.py manifest --version 0.6.0-local.1
 $packageCommit = git rev-parse HEAD
@@ -829,8 +956,8 @@ the API, behaviour, store schemas or optional wire features; a patch release nev
 | IndexedDB document schema | 3 | 4 (from 3 in place) | 4 | 4 | 5 (from 3 or 4 in place) |
 | Orchestration metadata (SQLite/IndexedDB) | – | – | schema 1 (separate from the document schema) | feature header 2, set explicitly when protected payloads or v2 blobs are enabled | feature version 3, set on first use of package sets |
 | Browser blob database | – | 1 or 2 | 1 or 2 | 1 or 2 | 3 (from 1 or 2 in place) |
-| PostgreSQL authority | 1 | 2 (from 1 in place) | 2 | 2 | 2 |
-| SQL Server authority | – | 3 (new; dev schemas 1/2 upgrade) | 3 | 3 | 3; Change Tracking capture migrates to 2 |
+| PostgreSQL authority | 1 | 2 (from 1 in place) | 2 | 2 | 3 (from 1 or 2 in place; tables re-keyed by feed id) |
+| SQL Server authority | – | 3 (new; dev schemas 1/2 upgrade) | 3 | 3 | 4 (from 1–3 in place); Change Tracking capture migrates to 2 |
 | Sync wire protocol | v1 | v1 + optional features | v1 + opt-in download tickets | v1 | v1 + optional multipart blob routes |
 
 #### 0.1.0 → 0.2.0
@@ -929,9 +1056,82 @@ Apart from the fail-closed endpoints below, the public APIs add to 0.5.0. Everyt
   callers now get `401 unauthorized` on every route even without `.RequireAuthorization()`; set `AllowAnonymous = true`
   for public data, demos and tests.
 
+- **Packages split (D1, breaking).** Blob caches, transfers, encryption, the `Attachments` facade and account maintenance
+  moved to `Bsync.Attachments`; offline packages, workflows, read models, background dispatch and the diagnostics export
+  moved to `Bsync.Offline`. Namespaces did not change. If a project uses those types and references only `Bsync`, add
+  the package (`Bsync.Offline` brings `Bsync.Attachments`); `Bsync.Blazor`, `Bsync.Storage.Sqlite` and
+  `Bsync.Server.AspNetCore` already depend on `Bsync.Attachments`. Replace `OfflineDiagnosticExport.ReadJson` with
+  `OfflineDiagnosticReport.ReadJson`.
+
+- **Sync rules (C1).** Instead of `Readers` and `PrincipalKey`, a collection can replicate by rules that replicas
+  subscribe to on demand:
+
+  ```csharp
+  var rules = new SyncRules<TaskItem>()
+      .Add("project", t => t.ProjectId, (caller, projectId) => caller.Principal.HasClaim("project", projectId))
+      .AddForCaller("mine", t => t.AssigneeId, caller => caller.Principal.FindFirst("sub")?.Value);
+  bsync.AddCollection<TaskItem>("tasks", json, configure: c => c with { Rules = rules });
+
+  // Client: inject SyncSubscriptions<TaskItem>.
+  subscriptions.Subscribe("mine");
+  subscriptions.Subscribe("project", projectId);   // downloads that project's tasks
+  subscriptions.Unsubscribe("project", projectId); // evicts those no other subscription holds
+  ```
+
+  Upload local changes before unsubscribing (`SyncSession.SyncAsync`), since an evicted document with pending changes is
+  parked as `forbidden`. Rule values longer than an id or with control characters are hashed: they replicate, but cannot
+  authorize writes on their own.
+
+- **EF Core (D9).** If the application already keeps its data in EF Core, add `Bsync.Server.EntityFrameworkCore` and map
+  the entity set instead of writing a handler and publisher by hand:
+
+  ```csharp
+  var orders = new SyncEntitySet<OrderDocument, Order> { ScopeOf = o => o.TenantId, AssignScope = (o, scope) => o.TenantId = scope };
+  bsync.UsePostgreSql(dataSource).AddCollection<OrderDocument>("orders", json,
+      configure: c => c.WithEntityFramework(connection => new AppDb(new DbContextOptionsBuilder<AppDb>().UseNpgsql(connection).Options), orders));
+  // Elsewhere in the application:
+  await db.SaveChangesAndPublishAsync(SyncProjection.For(orders, authority));   // authority: ISyncPublisher<OrderDocument>
+  ```
+
+  Rows are keyed by their primary key alone, so the same id cannot live in two scopes; to move a row between scopes,
+  delete and add it. With a retrying execution strategy, wrap the save in `CreateExecutionStrategy().ExecuteAsync`.
+
+- **Live pages on one connection (C2).** A group of collections now also offers `POST {prefix}/stream`. Clients
+  registered with `AddBsync` and more than one collection (or transports sharing one `HttpPullBatch`) open one stream per
+  account instead of a hint stream per collection; it carries the changed pages themselves, so a change reaches a live
+  client without a pull request. Count the connection in your load-balancer timeouts and limits like a hint stream
+  (`MaxHintStreamLifetime` applies). `HttpPullBatch.StreamRequests` and `StreamedPages` show it working.
+
 - **`ServerSyncCollection` notifications are asynchronous** (P15): a subscriber is called once per burst of commits,
   about 50 ms later (`ChangeNotificationDelay`), on a thread-pool thread, not inside the committing call. Components
   already dispatch with `InvokeAsync`; code that read a counter right after a write must wait for it.
+- **Encrypted blobs and protected metadata use per-context subkeys** (B12). Data written by 0.6.0 cannot be read by
+  0.5.0 (it would fail authentication, never return wrong bytes); 0.6.0 reads everything older. Upgrade every process and
+  tab sharing encrypted caches together. Remove `BudgetedBlobEncryption` and its ledger when convenient; it still works
+  but is obsolete, and its ledger records can be deleted once no older process uses the key.
+- **Authority schemas: PostgreSQL 2 → 3, SQL Server 3 → 4** (P1–P5). Both upgrade in place under a lock on first
+  start. PostgreSQL 3 rebuilds `bs_documents`, `bs_receipts` and `bs_document_access` keyed by an integer feed id, so
+  the first start after the upgrade copies those tables once: plan a maintenance window for large databases. SQL Server
+  4 adds table types, a `rowversion` column on `feeds`, a receipt timestamp and a head-sample table. Stop every older
+  server instance first; they refuse the new schema.
+- **Accepted receipts without a document copy** (P5): a replay of an accepted operation is answered from the request
+  itself. A 0.5.0 server reading a receipt written by 0.6.0 would answer an accepted outcome without a document, so do
+  not run both versions against one database.
+- **Document and page size limits** (P2): the database authorities reject documents above 4 MiB of JSON with
+  `payload-too-large` and end pull pages at 16 MiB. Raise `MaxDocumentBytes` (and `MaxPageBytes`) if you store larger
+  documents.
+- **Lock timeout** (P1): a push that waits more than `LockTimeout` (10 s) for its feed is answered `unavailable` and
+  retried by the replica. Set `TimeSpan.Zero` to wait as before.
+- **Retention runs on one instance** (P4): with PostgreSQL or SQL Server, `SyncRetention` keeps its samples in the
+  database and purges receipts of every kind by age (`ReceiptHorizon`, default `MaxOfflineHorizon`), measured by the
+  database's clock. After the upgrade, nothing is purged until one horizon has passed, as after any restart before.
+- **Write handlers see feed rows at the end** (D8): SQL Server and PostgreSQL now write their own feed rows after all
+  handlers of a request ran. A handler that read `bsync.documents` for an earlier operation of the same request must
+  read its own tables instead.
+- **Writes to unreadable documents skip application hooks** (A5): with read membership, a caller that may not read an
+  existing document is answered `forbidden` before `CanWrite` and `Validator` run. In-memory and PostgreSQL used to
+  call `CanWrite` (in-memory also `Validator`) first. To restrict who may grant or revoke read access, set
+  `CanChangeReaders`; without it, every current reader may change a document's readers.
 - **Throwing hooks reject one operation** (A3): a `Validator`, `CanWrite` or write handler that throws now rejects its
   operation with `server-error` instead of failing the request with 503. To make the replica retry, throw a database or
   I/O exception or return `SyncWriteDecision.RetryLater`.
@@ -979,7 +1179,7 @@ Windows x64 machine with .NET 10 and Playwright 1.63, which bundles Chromium, Fi
 | MAUI iOS | Unverified | Bindings compile against reference assemblies; no app build or device run. |
 | MAUI Mac Catalyst | Unverified | Not built. |
 | Native background (WorkManager, BGTaskScheduler, URLSession) | Unverified | Source recipes only; no OS-delivered run (E4, R7). |
-| PostgreSQL authority | Verified | 17.6 on Windows, 17 on Linux CI. Cloud PostgreSQL not run. |
+| PostgreSQL authority | Verified | 17.6 and 18.1 on Windows, 17 on Linux CI. Cloud PostgreSQL not run. |
 | SQL Server authority | Verified | 2025 LocalDB on Windows, 2022 Linux container in CI. Azure SQL not run. |
 | SQL Server workflows / Change Tracking | Verified (experimental) | LocalDB, same database, restore and process-kill drills. |
 | S3-compatible storage (sample recipe) | Verified locally | SeaweedFS 4.48 on loopback: expiry, refresh, multipart, CORS in three engines. |
@@ -1023,6 +1223,8 @@ dotnet run -c Release --project src/Tests/Bsync.Benchmarks -- offline-probe <abs
 dotnet src/Tests/Bsync.Benchmarks/bin/Release/net10.0/Bsync.Benchmarks.dll peak <file.db> 50000
 dotnet src/Tests/Bsync.Benchmarks/bin/Release/net10.0/Bsync.Benchmarks.dll throughput sqlserver "<connection to master>" 16 500
 dotnet src/Tests/Bsync.Benchmarks/bin/Release/net10.0/Bsync.Benchmarks.dll throughput postgres "<connection to postgres>" 16 500
+dotnet src/Tests/Bsync.Benchmarks/bin/Release/net10.0/Bsync.Benchmarks.dll server-alloc postgres "<connection to postgres>"
+dotnet src/Tests/Bsync.Benchmarks/bin/Release/net10.0/Bsync.Benchmarks.dll hints 10000
 ```
 
 The throughput mode creates a temporary database and drops it afterwards. For release evidence, run on an idle machine
@@ -1049,11 +1251,41 @@ so no network was involved. SQLite used `synchronous=FULL` unless noted. Numbers
 
 | Authority throughput, 16 sessions × 500 docs | Push, shared feed | Push, feed per session | Pull, feed per session |
 |---|---:|---:|---:|
-| SQL Server 2025 LocalDB | ~1,300 ops/s | ~5,300 ops/s | ~33,000 changes/s |
-| PostgreSQL 17.6 (default config, same disk) | 813 ops/s | 10,101 ops/s | 41,528 changes/s |
+| SQL Server 2025 LocalDB, 0.5.0 | ~1,300 ops/s | ~5,300 ops/s | ~33,000 changes/s |
+| PostgreSQL 17.6 (default config, same disk), 0.5.0 | 813 ops/s | 10,101 ops/s | 41,528 changes/s |
+| SQL Server (local default instance), 0.6.0 set-based push | 1,891 ops/s | 3,694 ops/s | 64,295 changes/s |
+| PostgreSQL 18.1 (default config), 0.6.0 set-based push | 10,974 ops/s | 9,853 ops/s | 78,803 changes/s |
 
 A feed's writes are serialized by its lock, so a shared feed slows as sessions compete; separate feeds (tenants)
-commit in parallel and pulls take no lock.
+commit in parallel and pulls take no lock. Since 0.6.0 (P1) a push holds the lock for a fixed number of round trips,
+so a shared PostgreSQL feed is about as fast as separate ones. The 0.6.0 SQL Server rows ran on a full local instance,
+not LocalDB, so compare them with each other, not with the 0.5.0 rows. Measured December 2026 with
+`throughput sqlserver|postgres … 16 500`.
+
+| Server-side measurement (0.6.0) | SQL Server | PostgreSQL |
+|---|---:|---:|
+| Allocated by the authority per pushed document (`server-alloc`, 10,000 new documents in requests of 500) | 10.6 KB | 9.2 KB |
+| One session pushing requests of 500 | 7,850 ops/s | 22,521 ops/s |
+
+| Hint streams (`hints 10000`, Kestrel on loopback, one tenant, read membership, client in the same process) | Result |
+|---|---:|
+| Open 10,000 SSE streams, at most 256 connecting at a time | 2.4 s |
+| A commit read by one principal reaches its stream | 17 ms; no other stream wakes |
+| A publisher commit (principals unknown) reaches all 10,000 streams | 148 ms |
+| Working set, server and 10,000 clients | 417 MiB |
+
+| IndexedDB replica, 100,000 documents of 2 KiB (Playwright, Windows; `BSYNC_BROWSER_SCAN=100000`) | Chromium | Firefox |
+|---|---:|---:|
+| Full scan (`QueryAsync`) | 3.3 s | 4.1 s |
+| First page of 50 (`QueryPageAsync`) | 27 ms | 4 ms |
+
+SQLite-WASM on OPFS in a worker was measured against IndexedDB for the same access patterns and was slower in every one
+(writes 5 to 15 times, scans 3 to 13 times; ADR-050), so the browser store stays IndexedDB.
+
+Browser budgets (asserted by `ScanAndFirstPageWithinBudget` in Chromium and Firefox): a full scan within 0.1 ms per
+document plus 2 s, a first page within 250 ms. Since 0.6.0 (P9) a read crosses JS interop once, as one UTF-8 JSON array of
+the stored documents. Playwright's WebKit build on Windows needs about 0.7 s for a first page even at 100 documents, so it
+is not representative of Safari and has no budget; native Safari runs are E6. Measured December 2026.
 
 Desktop p95 targets: local write or 50-item page 50 ms; 1 MiB package staging or a 16 MiB encrypted range read
 250 ms; reconnecting 1,000 writes 10 s; probe peak memory 1 GiB. Writes and indexed pages meet them easily; an
@@ -1063,12 +1295,8 @@ unindexed ordered page misses at 50,000 documents (and at 10,000 with SQLite). N
 
 | Gap | Plan item |
 |---|---|
-| Shared-feed push throughput falls under contention; the feed lock is held across several round trips per operation | P1 |
-| Pull pages are limited by count, not bytes; server memory per pull is not bounded | P2 |
-| Hint fan-out wakes every client of a tenant on every commit; the 10,000 SSE clients target is not yet measured | P3 |
-| PostgreSQL serializes each document about six times per operation | P6 |
-| IndexedDB and browsers have no measurements; interop encodes documents three times | P9, P10 |
+| IndexedDB writes still send documents as strings inside JSON; WebKit and Safari have no budgets | E6, R8 |
 | A filtered `CountAsync` without an index reads every document; while two writers with different index sets alternate, index queries evaluate the collection in memory | P11 |
-| Blazor Server sorts the whole scope (up to 10,000 documents) for a custom order or an index range | P15 |
+| Blazor Server streams the whole scope for a custom order or an index range (memory bounded by the page since 0.6.0, time still linear in the scope) | P15 |
 | v1 encrypted appends rewrite the whole partial (quadratic for large objects; use chunked v2) | ADR-025 |
 | No phone, tablet or network-latency measurements; per-target budgets, peak memory, write amplification and cancellation latency are not measured | R8, E6 |

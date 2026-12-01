@@ -27,4 +27,28 @@ public readonly record struct PullRequest(
     [JsonPropertyName("replica")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Replica { get; init; }
+
+    /// <summary>
+    /// The sync rule subscription this pull reads (C1, feature <see cref="SyncFeatures.Rules"/>): the checkpoint is a
+    /// position in that subscription's view. Absent for collections without rules.
+    /// </summary>
+    [JsonPropertyName("subscription")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public SyncSubscription? Subscription { get; init; }
+
+    /// <summary>
+    /// The replica's other subscriptions (C1): a document that leaves <see cref="Subscription"/> but stays in one of these
+    /// is not removed. The server ignores subscriptions the caller may not hold.
+    /// </summary>
+    [JsonPropertyName("also")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<SyncSubscription>? Also { get; init; }
+
+    /// <summary>
+    /// The replica is leaving <see cref="Subscription"/> (C1): the pull, from the start, returns as removals the documents
+    /// of the subscription that none of <see cref="Also"/> holds, and no changes.
+    /// </summary>
+    [JsonPropertyName("leaving")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool Leaving { get; init; }
 }

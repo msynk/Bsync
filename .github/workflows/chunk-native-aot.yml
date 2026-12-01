@@ -18,7 +18,7 @@ jobs:
         shell: pwsh
         run: |
           $suffix = 'nativeaot.${{ github.run_id }}.${{ github.run_attempt }}'
-          foreach ($package in @('Bsync', 'Bsync.Storage.Sqlite')) {
+          foreach ($package in @('Bsync', 'Bsync.Attachments', 'Bsync.Storage.Sqlite')) {
             dotnet pack "src/Bsync/$package" -c Release -o artifacts/packages -p:VersionSuffix=$suffix
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

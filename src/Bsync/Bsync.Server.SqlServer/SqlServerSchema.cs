@@ -7,7 +7,7 @@ namespace Bsync.Server.SqlServer;
 /// <summary>Creates and migrates the authority's tables (ADR-011, ADR-014). Safe to run from several processes at once.</summary>
 internal static partial class SqlServerSchema
 {
-    public const int CurrentVersion = 3;
+    public const int CurrentVersion = 4;
 
     /// <summary>
     /// Version 1. Keys are <c>varbinary</c> holding UTF-16BE bytes: exact equality (an <c>nvarchar</c> comparison ignores
@@ -85,6 +85,24 @@ internal static partial class SqlServerSchema
         IF COL_LENGTH(N'{0}.[receipts]', N'arguments') IS NULL
             EXEC(N'ALTER TABLE {0}.[receipts] ADD [arguments] nvarchar(max) NULL');
         """;
+
+    /// <summary>
+    /// Version 4 (P1, P3, P4, P5): table types for set-based pushes, receipt timestamps (age-based purging of every kind),
+    /// a <c>rowversion</c> on feeds so commit polling reads only the feeds that changed, and persisted head samples for
+    /// retention. Each statement runs on its own, so later ones see the columns earlier ones add.
+    /// </summary>
+    private static readonly string[] Version4 =
+    [
+        "IF TYPE_ID(N'{0}.[key_list]') IS NULL EXEC(N'CREATE TYPE {0}.[key_list] AS TABLE ([k] varbinary(512) NOT NULL PRIMARY KEY)')",
+        "IF TYPE_ID(N'{0}.[document_rows]') IS NULL EXEC(N'CREATE TYPE {0}.[document_rows] AS TABLE ([id_key] varbinary(512) NOT NULL PRIMARY KEY, [id] nvarchar(256) NOT NULL, [version] bigint NOT NULL, [deleted] bit NOT NULL, [document] nvarchar(max) NOT NULL)')",
+        "IF TYPE_ID(N'{0}.[access_rows]') IS NULL EXEC(N'CREATE TYPE {0}.[access_rows] AS TABLE ([id_key] varbinary(512) NOT NULL, [principal_key] varbinary(512) NOT NULL, [id] nvarchar(256) NOT NULL, [version] bigint NOT NULL, [granted] bit NOT NULL, PRIMARY KEY ([id_key], [principal_key]))')",
+        "IF TYPE_ID(N'{0}.[receipt_rows]') IS NULL EXEC(N'CREATE TYPE {0}.[receipt_rows] AS TABLE ([operation_key] varbinary(512) NOT NULL PRIMARY KEY, [fingerprint] char(64) NOT NULL, [kind] smallint NOT NULL, [version] bigint NULL, [error_code] nvarchar(256) NULL, [message] nvarchar(max) NULL, [document] nvarchar(max) NULL, [arguments] nvarchar(max) NULL)')",
+        "IF COL_LENGTH(N'{0}.[receipts]', N'created_at') IS NULL EXEC(N'ALTER TABLE {0}.[receipts] ADD [created_at] datetime2(3) NOT NULL CONSTRAINT [receipts_created_at] DEFAULT SYSUTCDATETIME()')",
+        "IF INDEXPROPERTY(OBJECT_ID(N'{0}.[receipts]'), N'receipts_age', 'IndexID') IS NULL EXEC(N'CREATE INDEX [receipts_age] ON {0}.[receipts] ([created_at])')",
+        "IF COL_LENGTH(N'{0}.[feeds]', N'changed') IS NULL EXEC(N'ALTER TABLE {0}.[feeds] ADD [changed] rowversion')",
+        "IF INDEXPROPERTY(OBJECT_ID(N'{0}.[feeds]'), N'feeds_changed', 'IndexID') IS NULL EXEC(N'CREATE INDEX [feeds_changed] ON {0}.[feeds] ([collection_key], [changed]) INCLUDE ([scope])')",
+        "IF OBJECT_ID(N'{0}.[head_samples]', N'U') IS NULL EXEC(N'CREATE TABLE {0}.[head_samples] ([feed_id] int NOT NULL, [recorded_at] datetime2(3) NOT NULL, [version] bigint NOT NULL, CONSTRAINT [head_samples_pk] PRIMARY KEY ([feed_id], [recorded_at]))')",
+    ];
 
     /// <summary>Validates and quotes a schema name.</summary>
     public static string Quote(string schema)
@@ -171,6 +189,19 @@ internal static partial class SqlServerSchema
             }
 
             await using var mark = new SqlCommand($"UPDATE {quoted}.[meta] SET [value] = '3' WHERE [key] = 'schema_version'", connection, transaction);
+            await mark.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            version = 3;
+        }
+
+        if (version == 3)
+        {
+            foreach (var statement in Version4)
+            {
+                await using var upgrade = new SqlCommand(string.Format(CultureInfo.InvariantCulture, statement, quoted), connection, transaction);
+                await upgrade.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            await using var mark = new SqlCommand($"UPDATE {quoted}.[meta] SET [value] = '4' WHERE [key] = 'schema_version'", connection, transaction);
             await mark.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
 

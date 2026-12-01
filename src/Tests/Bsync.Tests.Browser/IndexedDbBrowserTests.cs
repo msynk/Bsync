@@ -490,6 +490,47 @@ public sealed class IndexedDbBrowserTests(BrowserFixture fixture)
         Assert.Equal("5|none|true|none|true", stored);
     }
 
+    [Theory(DisplayName = "P10: a local write and the pending count that follows it cost one interop call; a record another tab changed costs one more")]
+    [MemberData(nameof(Browsers))]
+    public async Task LocalWriteIsOneInteropCall(string browser)
+    {
+        var (context, page) = await NewDeviceAsync(browser);
+        await using var _ = context;
+
+        var calls = await page.CallAsync("LocalWriteCalls", Unique("p10calls"));
+
+        Assert.Equal("commit=1|commit=1|commit+commit=1|three", calls);
+    }
+
+    [Theory(DisplayName = "P9: a full scan and a first page of 2 KB documents stay within the browser budgets")]
+    [MemberData(nameof(Browsers))]
+    public async Task ScanAndFirstPageWithinBudget(string browser)
+    {
+        // BSYNC_BROWSER_SCAN raises the count (100000 for the published numbers); the default keeps the suite fast.
+        // Playwright's WebKit on Windows is an order of magnitude slower than Safari even at 100 documents, so it runs a
+        // small correctness pass without budgets; native Safari is qualified separately (E6).
+        var webkit = browser == "webkit";
+        var count = webkit ? 200 : int.TryParse(Environment.GetEnvironmentVariable("BSYNC_BROWSER_SCAN"), out var configured) ? configured : 10_000;
+        var (context, page) = await NewDeviceAsync(browser);
+        await using var _ = context;
+        var database = Unique("p9scan");
+        for (var from = 0; from < count; from += 2_000)
+        {
+            Assert.Equal("ok", await page.CallAsync("ScanSeed", database, from, Math.Min(2_000, count - from), 2048));
+        }
+
+        var measured = (await page.CallAsync("ScanMeasure", database)).Split('|').Select(int.Parse).ToArray();
+        Console.WriteLine($"P9 {browser}: {measured[0]} documents, full scan {measured[1]} ms, first page {measured[2]} ms");
+
+        Assert.Equal((count, 50), (measured[0], measured[3]));
+        if (!webkit)
+        {
+            // Budgets (docs/guide.md, browser budgets): a full scan within 0.1 ms per document plus 2 s, a first page within 250 ms.
+            Assert.True(measured[1] <= count / 10 + 2_000, $"Full scan of {count} documents took {measured[1]} ms.");
+            Assert.True(measured[2] <= 250, $"The first page took {measured[2]} ms.");
+        }
+    }
+
     [Theory(DisplayName = "P14: the orchestration store keeps one connection per database instead of opening it for every call")]
     [MemberData(nameof(Browsers))]
     public async Task OrchestrationStoreReusesItsConnection(string browser)

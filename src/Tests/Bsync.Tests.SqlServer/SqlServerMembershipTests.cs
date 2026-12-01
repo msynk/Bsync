@@ -82,14 +82,14 @@ public sealed class SqlServerMembershipTests(ITestOutputHelper output) : IAsyncL
         await using var upgraded = await _database.AuthorityAsync();
         var replay = await upgraded.PushAsync(SyncCallContext.Anonymous, new PushRequest<Note>([operation]));
 
-        Assert.Equal(3, await _database.ScalarAsync("SELECT CAST(value AS int) FROM bsync.meta WHERE [key] = 'schema_version'"));
+        Assert.Equal(4, await _database.ScalarAsync("SELECT CAST(value AS int) FROM bsync.meta WHERE [key] = 'schema_version'"));
         Assert.Equal(1, await _database.ScalarAsync("SELECT count(*) FROM sys.columns WHERE object_id = OBJECT_ID('bsync.receipts') AND name = 'arguments'"));
         Assert.Equal(1, await _database.ScalarAsync("SELECT count(*) FROM sys.tables WHERE name = 'document_access'"));
         Assert.Equal("kept", (await upgraded.GetAsync(SyncCallContext.Anonymous, "n1"))!.Document.Title);
         Assert.True(replay.Outcomes.Single().IsDuplicate); // the receipt survived the upgrade
     }
 
-    [Fact(DisplayName = "C5 I17: a schema 2 database (0.2.0 pre-release) upgrades to schema 3; its receipts gain arguments and replay unchanged")]
+    [Fact(DisplayName = "C5 I17: a schema 2 database (0.2.0 pre-release) upgrades to the current schema; its receipts gain arguments and replay unchanged")]
     public async Task SchemaTwoUpgrades()
     {
         var operation = new PushOperation<Note>("o1", "n1", null, new Note { Id = "n1", Title = "kept", UpdatedAt = new HlcTimestamp(SystemPhysicalClock.Instance.NowMilliseconds(), 0, "n") });
@@ -103,7 +103,7 @@ public sealed class SqlServerMembershipTests(ITestOutputHelper output) : IAsyncL
         await using var upgraded = await _database.AuthorityAsync();
         var replay = await upgraded.PushAsync(SyncCallContext.Anonymous, new PushRequest<Note>([operation]));
 
-        Assert.Equal(3, await _database.ScalarAsync("SELECT CAST(value AS int) FROM bsync.meta WHERE [key] = 'schema_version'"));
+        Assert.Equal(4, await _database.ScalarAsync("SELECT CAST(value AS int) FROM bsync.meta WHERE [key] = 'schema_version'"));
         Assert.True(replay.Outcomes.Single().IsDuplicate);
         Assert.Null(replay.Outcomes.Single().Arguments);
     }

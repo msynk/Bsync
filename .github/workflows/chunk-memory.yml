@@ -29,7 +29,7 @@ jobs:
         shell: pwsh
         run: |
           $suffix = "memory.$env:GITHUB_RUN_ID.$env:GITHUB_RUN_ATTEMPT"
-          foreach ($package in @('Bsync', 'Bsync.Storage.Sqlite')) {
+          foreach ($package in @('Bsync', 'Bsync.Attachments', 'Bsync.Storage.Sqlite')) {
             dotnet pack "src/Bsync/$package" -c Release -o artifacts/packages "-p:VersionSuffix=$suffix"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

@@ -1,7 +1,7 @@
 # Bsync architecture
 
 How Bsync works, why it is built this way, what it guarantees and where its limits are. This page holds the design
-decisions (ADR-001 to ADR-041), the invariants (I01–I29) and the compatibility policy. Source comments cite ADR and
+decisions (ADR-001 to ADR-051), the invariants (I01–I29) and the compatibility policy. Source comments cite ADR and
 invariant numbers; they keep their meaning here.
 
 Related: [protocol specification](protocol.md), [guide](guide.md) (using and operating Bsync),
@@ -53,8 +53,9 @@ operation (`accepted`, `conflict`, `rejected`, `retry-later`) and replays duplic
 opaque checkpoint and receives a page of `(document, version)` and removals; page and checkpoint commit together.
 Hints carry no data; they only trigger a pull, so losing them never loses data.
 
-**Packages** (ADR-012): `Bsync`, `Bsync.Blazor`, `Bsync.Storage.Sqlite`, `Bsync.Server.AspNetCore`,
-`Bsync.Server.PostgreSql`, `Bsync.Server.SqlServer`; `net10.0` only.
+**Packages** (ADR-012, ADR-051): `Bsync` (with its source generator), `Bsync.Attachments`, `Bsync.Offline`,
+`Bsync.Blazor`, `Bsync.Storage.Sqlite`, `Bsync.Server.AspNetCore`, `Bsync.Server.PostgreSql`, `Bsync.Server.SqlServer`,
+`Bsync.Server.EntityFrameworkCore`; `net10.0` only. `Bsync.Maui` also targets Android, iOS and Mac Catalyst (ADR-048).
 
 ---
 
@@ -188,9 +189,44 @@ stamps. Tabs exchange hints over a BroadcastChannel (E1): committed change ids, 
 holder push; a lost hint only delays work to the next tick or interval. Quota, eviction and private-mode failures are errors, never success. SQLite-WASM on OPFS is deferred until a
 benchmark needs it. Not tested: native Safari, mobile browsers, real quota pressure. A cancelled lease request releases a
 late grant (A7); an open abandoned after its blocked timeout is closed, a connection the browser closed is reopened
-transparently, and transaction failures keep their cause (A14). Interop cost (P9, P10), cross-tab messaging (E1) and
-worker/OPFS (E2) are tracked in
-[implementation plan](implementation-plan.md). **Status:** Accepted.
+transparently, and transaction failures keep their cause (A14). Reads cross interop once as a UTF-8 JSON array of the
+stored documents, parsed in one pass (P9); the documents stay JSON text in IndexedDB, and `[JSImport]` was not adopted:
+the store is reached through `IJSRuntime` (whose byte arrays are already binary in WebAssembly), which tests and hosts can
+wrap. SQLite-WASM on OPFS and a worker-hosted store were evaluated and not adopted (ADR-050). **Status:** Accepted.
+
+### ADR-051: A smaller core, with attachments and offline orchestration as packages
+
+D1: the core package carried 288 public types, most of them for attachments and offline content that a typical app
+never touches. 0.6.0 splits it along existing dependency lines, keeping namespaces so code that uses the types only
+needs a package reference: `Bsync` (213 types: protocol, engine, client session and collection, server authority,
+stores, conflicts, testing) ← `Bsync.Attachments` (68: blob caches, encryption, transfers and repair, pins and their
+maintenance, the `Attachments` facade, account maintenance and composition) ← `Bsync.Offline` (37: offline packages and
+package sets, recoverable workflows, local read models, background work dispatch, offline diagnostics export).
+`Bsync.Blazor`, `Bsync.Storage.Sqlite` and `Bsync.Server.AspNetCore` reference `Bsync.Attachments` (their blob stores
+and routes), `Bsync.Maui` references `Bsync.Offline`. The one dependency that pointed upwards, blob maintenance reading
+package manifests to resolve package pins, became a reader that `Bsync.Offline` registers when it loads; without it a
+package pin is kept (unknown), never released. `OfflineDiagnosticReport` stays in the core so diagnostics viewers need
+only it. Type forwarding was not possible (the new packages depend on the core), so this is a binary break for 0.5.0
+consumers of the moved types; sources compile once the package is referenced. **Status:** Accepted (D1).
+
+### ADR-050: Browser storage stays IndexedDB on the page's thread
+
+Evidence for ADR-008 (E2), from `src/Tools/Bsync.BrowserStorageEvaluation` (`node run.mjs 20000 2048`: 20,000 documents
+of 2 KiB written in transactions of 1,000, a full scan and an ordered first page of 50; Playwright 1.63 on Windows,
+December 2026):
+
+| | IndexedDB write / scan / first page | SQLite-WASM 3.54 (opfs-sahpool, worker) write / scan / first page |
+|---|---|---|
+| Chromium 153 | 0.30 s / 0.19 s / 0.9 ms | 4.47 s / 2.55 s / 6.7 ms |
+| Firefox 155 | 0.59 s / 0.19 s / 9 ms | 2.88 s / 0.58 s / 3 ms |
+| WebKit (Playwright build) | 307 s / 0.16 s / 3 ms | fails to open (OPFS access handle error) |
+
+IndexedDB is faster for every pattern the store uses, and the SQLite path adds a worker hop for each call that the
+numbers do not include; so SQLite-WASM is not adopted, and IndexedDB stays the only browser store. The store and the
+sync loop also stay on the page's thread: Blazor WebAssembly runs the .NET runtime, and with it the engine, the
+transforms and the JSON work, on that thread, and a worker could host only the JavaScript half of each call, adding a
+message hop without removing .NET work. Revisit when .NET can run a second runtime in a worker for Blazor, or when a
+browser's IndexedDB becomes the bottleneck in a measurement. **Status:** Accepted (E2 evaluation).
 
 ### ADR-018: Declared secondary indexes in local stores
 
@@ -219,8 +255,9 @@ medium views; generation cleanup comes with the owned variant (ADR-027). **Statu
 All writes to synchronized collections go through one authoritative service that does the conditional write, the
 receipt and the feed append in one transaction; HTTP and in-process callers share it (I18). Concurrency comes from the
 database, never a process lock. PostgreSQL first, on Npgsql directly; SQL Server second (ADR-014). Writes that bypass the
-service are unsupported unless published explicitly (ADR-014, ADR-040) or captured (ADR-041). PostgreSQL write handler,
-EF Core integration and logical decoding (D8, D9, C9) are tracked in [implementation plan](implementation-plan.md).
+service are unsupported unless published explicitly (ADR-014, ADR-040) or captured (ADR-041). Both durable authorities
+run `ISyncWriteHandler<T>` (D8). EF Core integration and logical decoding (D9, C9) are tracked in
+[implementation plan](implementation-plan.md).
 **Status:** Accepted.
 
 ### ADR-014: SQL Server authority on the application's database
@@ -231,8 +268,8 @@ Core `SaveChanges` and a feed append commit together. `ISyncWriteHandler<T>` run
 checks and returns `Accept(canonical)`, `Conflict`, `Reject` (receipt kept) or `RetryLater` (no receipt); it must not
 commit or do network I/O and never runs for replays. `ISyncPublisher<T>` adds server-originated changes under the same
 lock. Shared writable documents live once in a group scope. After a restore call `BeginNewEpochAsync(versionFloor)`.
-Set-based push (P1), hint polling (P3) and deterministic failures as rejections (A3) are tracked in
-[implementation plan](implementation-plan.md). **Status:** Accepted; verified on SQL Server 2025 LocalDB.
+Pushes are set-based (ADR-042); commit polling reads only feeds whose `rowversion` changed. **Status:** Accepted;
+verified on SQL Server 2025 LocalDB.
 
 ### ADR-015: Read membership in the feed and removals without a resnapshot
 
@@ -240,9 +277,26 @@ With `Readers` and `PrincipalKey`, the authority computes a document's readers a
 per document and principal, versioned under the feed lock. A pull reads only the caller's rows, so pages are full and
 cost follows what the caller sees. Revocation returns the id in `removals`: clean copies are purged, dirty ones hidden and
 parked as `forbidden`. Peers without the `removals` feature get `reset-required` (`scope-changed`) instead. Writes and
-direct reads require current membership. A separate grant log was rejected (second allocator, dangling grants). Own-access
-removal reported as `forbidden` (A4), membership derived from client JSON (A5) and declarative sync rules (C1) are
-tracked in [implementation plan](implementation-plan.md). **Status:** Accepted; all three authorities.
+direct reads require current membership, checked before anything else about the document, so a non-reader learns only
+`forbidden`; an optional `CanChangeReaders` hook authorizes writes that change the readers (A5). A separate grant log was rejected (second allocator, dangling grants). Membership is
+still derived from the submitted JSON, so apps with roles beyond "reader" set `CanChangeReaders`; declarative sync rules
+build on it (ADR-049). **Status:** Accepted; all three authorities.
+
+### ADR-049: Sync rules as membership buckets
+
+Declarative partial replication (C1) reuses read membership instead of adding a second feed: `SyncRules<T>` names rules
+whose values put a document into buckets (`rule:value`, hashed when the value cannot be an id), computed at every write
+as its "readers", so each bucket has versioned access rows and pages stay full. A replica pulls one subscription at a
+time; the server resolves it to a bucket from the authenticated caller (a parameterized rule asks the application, a
+caller-bound rule takes the parameter from the caller), binds the checkpoint to the bucket, and suppresses the removal of
+a document another named subscription still holds. Leaving a subscription is a pull from the start that returns, as
+removals, what no remaining subscription holds. Admission for writes and direct reads asks whether the caller may hold
+any bucket of the stored document, and a write must leave the document in one, so a replica cannot inject documents
+into buckets it cannot read. The client keeps every subscription's checkpoint inside its one replica checkpoint, so
+stores and the engine are unchanged; a subscription the server refuses is dropped, and one that was held resets the
+replica, the only way to learn which documents it brought. Per-subscription local stores and a server-side subscription
+registry were rejected: the first multiplies replicas and queries, the second adds server state the client already
+holds. **Status:** Accepted (C1); in-memory, PostgreSQL and SQL Server.
 
 ### ADR-024: SQL Server capture spike
 
@@ -261,6 +315,67 @@ lookup, otherwise `reconciliation-required`), plus `AddBsyncWorkflowWorker`. Hel
 never commit it; feed locks are taken in one fixed order before domain rows; migrations are explicit deployment steps.
 Broader qualification and PostgreSQL equivalents (D8, O5) are tracked in [implementation plan](implementation-plan.md).
 **Status:** Experimental.
+
+### ADR-042: Set-based pushes with feed writes at the end
+
+A push locks its feed row, then loads every receipt, document and access row of the request in the same round trip
+(PostgreSQL batch with `= ANY`, SQL Server table-valued parameters), decides every operation in memory in protocol
+order, and writes documents, access rows, receipts and the new feed head in one more round trip. The lock is still held
+until commit, so versions stay a committed prefix (ADR-005); only its length changes, from four to seven round trips
+per operation to a constant. Write handlers run in between, in the transaction, with a savepoint per operation and per
+dependency group, and do not see the feed rows of earlier operations of the same request. PostgreSQL notifies after
+commit, coalesced per scope. A snapshot watermark that would release the lock before commit (ADR-005 option 1) was
+evaluated and not taken: the constant lock length removes most of the contention it would address, and it would make
+pulls wait on in-flight versions. **Status:** Accepted; both durable authorities (P1, D8).
+
+### ADR-043: Retention state in the authority's database
+
+`SyncRetention` purges by version, so it needs to know which version was a feed's head a horizon ago. Authorities with
+a database implement `ISyncRetentionState`: a head-sample table written on each run, receipts stamped with the
+database time and purged by age whatever their kind, and a session-level database lock (`pg_try_advisory_lock`,
+`sp_getapplock`) so one instance at a time purges a collection. In-memory samples remain for other targets. A
+per-version commit timestamp was rejected: it would add a column to every document row for a coarse, hourly need.
+**Status:** Accepted (P4, P5, C10).
+
+### ADR-047: EF Core entity sets as sync collections
+
+`Bsync.Server.EntityFrameworkCore` (D9) maps an EF entity set to a sync collection with `SyncEntitySet<TDocument,
+TEntity>`: the single-property primary key is the document id, members are copied by name as the EF model maps them
+(keys and store-generated values are not written), and `ToDocument`/`Apply` replace the copy where shapes differ. Both
+directions reuse existing contracts instead of new authority code: replicated writes go through an `ISyncWriteHandler`
+that opens a DbContext on the authority's connection and enlists in its transaction (ADR-014), and the application's own
+changes go through `ISyncPublisher` in the transaction of `SaveChangesAndPublishAsync`, so rows and feed always commit
+together on PostgreSQL and SQL Server. Rows are keyed by id alone, so a write to a row of another scope is `forbidden`.
+Interceptors were rejected for publishing: a `SaveChanges` without an explicit transaction has already committed when
+`SavedChanges` runs. The package reflects over member names, so it is not trim-safe (EF Core is not either).
+**Status:** Accepted (D9).
+
+### ADR-046: A source generator beside System.Text.Json's, not instead of it
+
+The `Bsync` package carries an incremental generator (D4) for `[SyncDocument]` partial classes: the `ISyncEntity`
+declaration, `SyncClone` (object initializer copies; collections of value types and strings are copied, value types and
+strings assigned, immutable collections shared; any other member type skips the cloner with `BSYNC003` and the JSON
+cloner is used), `SyncIndexes`, `SyncMergeOptions` (JSON pointers from `[JsonPropertyName]` or the context's camel-case
+policy) and typed `AddXxx()` registrations bound to the JSON context that serializes the class. Source generators do not
+see each other's output, so generating the JSON context or the `Id`/`UpdatedAt`/`Deleted` members would make them
+invisible to System.Text.Json's generator: the context stays a declaration the generator finds, and the entity members
+come from the `SyncEntity` base class (in a referenced assembly, so System.Text.Json sees them) or the class itself
+(`BSYNC005` otherwise). Moving the members into the envelope was rejected: it changes the wire format and every store.
+Everything generated is plain C# without reflection, so it is trim and AOT safe. **Status:** Accepted (D4).
+
+### ADR-045: Live pages on one Server-Sent Events stream per account
+
+A grouped server streams pull pages, not only hints, on `POST {prefix}/stream` (C2). The client names each collection's
+next pull request; the server pulls it on connect and after each commit in the caller's scope and continues from each
+page's checkpoint, so the stream needs no messages from the client. The client keeps delivered pages keyed by the exact
+request they answer and serves its next pull from one when it matches; when the client pulled on its own meanwhile, its
+checkpoint and the stream's differ until both reach the feed head, where checkpoints coincide again, so the worst case
+is one page sent twice. The pull itself is unchanged (same authority call, validation, audit and metrics), so
+correctness still rests on pulls (I13). The transports of an account share one connection through `HttpPullBatch`; a
+collection that starts listening later reconnects it with the larger set. WebSockets or SignalR were rejected for now:
+a second transport with its own authentication, proxy and scaling story, for a one-way flow that Server-Sent Events over
+`fetch` already carry on HTTP/2 and in the browser; a bidirectional channel can follow if pushes over it prove useful.
+**Status:** Accepted (C2).
 
 ### ADR-041: Bounded SQL Server Change Tracking capture
 
@@ -310,9 +425,9 @@ bundle (R4) is tracked in [implementation plan](implementation-plan.md). **Statu
 plaintext hash, mode, key and length as associated data, and checks digest, length, tag and plaintext hash before
 exposing bytes. Platform and Web Crypto only. Objects are capped at 16 MiB; appends rewrite and opens authenticate the
 whole object. Rotation and migration (copy-and-verify, source kept) commit through metadata CAS; key or data failures
-never trigger repair or empty fallback. Hashes, sizes and timing stay visible; random nonces need a per-key budget.
-Sizes come from the metadata length (bound into the associated data) without decrypting. Subkeys instead of a nonce
-ledger (B12) and cryptographic review (R5) are tracked in
+never trigger repair or empty fallback. Hashes, sizes and timing stay visible. Since 0.6.0 every envelope is sealed with
+a subkey derived from the key and its associated data (ADR-044), so random nonces need no per-key budget. Sizes come
+from the metadata length (bound into the associated data) without decrypting. Cryptographic review (R5) is tracked in
 [implementation plan](implementation-plan.md). **Status:** Accepted; opt-in.
 
 ### ADR-027: Account composition, owned read models and protected metadata
@@ -335,8 +450,8 @@ Proposed ceiling: 2^24 seals per actual key across all uses. Manifest sealing 2 
 (`manifest/partial` or `manifest/complete`) and length into the associated data, and completion reseals the manifest as
 complete, so an earlier partial manifest cannot authenticate as a truncated object. Pre-0.6 manifests (sealing 0) stay
 readable: the first `OpenReadAsync` verifies the whole plaintext hash and reseals them; sequential reads to the end also
-check the hash. Nonce strategy (B12) and independent review (R5) are tracked in
-[implementation plan](implementation-plan.md). **Status:** Experimental.
+check the hash. Chunks and manifests are sealed with per-context subkeys (ADR-044); independent review (R5) is tracked
+in [implementation plan](implementation-plan.md). **Status:** Experimental.
 
 ### ADR-035: Chunk scrubbing and key-retention observations
 
@@ -351,9 +466,22 @@ backups. **Status:** Experimental (with ADR-028).
 `BudgetedBlobEncryption` reserves one invocation per seal, keyed by a hash of the actual key so aliases cannot reset it;
 reservations are never refunded and the persisted ceiling can only be lowered. Multi-device keys need a shared or
 partitioned budget. IndexedDB blob storage (schema 3) keeps a capacity ledger in the same transaction as payload writes,
-uses Blob-backed objects with bounded range reads, and reconciles in pages after external changes. Replacing the ledger
-with per-generation subkeys (B12) is tracked in [implementation plan](implementation-plan.md). **Status:** Accepted;
-qualification open.
+uses Blob-backed objects with bounded range reads, and reconciles in pages after external changes. The invocation ledger
+is superseded by per-context subkeys (ADR-044) and its types are obsolete. **Status:** Invocation admission superseded
+by ADR-044; capacity ledger accepted, qualification open.
+
+### ADR-044: Per-context envelope subkeys
+
+Every AES-256-GCM seal (blob envelopes v1, chunks and manifests v2, protected metadata) uses the subkey
+`HKDF-SHA256(key, salt = empty, info = "Bsync.blob-envelope/2\0" || SHA-256(associated data))`. The associated data
+already names the context (account, hash, generation, chunk index, part, record), so each context has its own AES key
+and the 96-bit random-nonce birthday bound applies to the seals of one context (a few rewrites), not to every seal ever
+made with the key; no durable invocation counter is needed. The envelope layout and size are unchanged, so offsets and
+size accounting stay as they are. Opening tries the subkey, then the key itself, so envelopes written before 0.6.0 stay
+readable; 0.5.0 cannot read envelopes written since. Native (`HKDF`) and Web Crypto (`deriveKey` with HKDF) derive the
+same key; a known-answer vector computed outside the library pins it. A per-envelope random salt was rejected: it
+would grow every envelope by 32 bytes and change every size and offset computation. **Status:** Accepted (B12); part
+of the cryptographic review (R5).
 
 ---
 
@@ -484,7 +612,20 @@ Keep the NativeBackground runtime and Android/Apple hosts as versioned recipes, 
 dependencies in the portable package. Consumers own OS registration, signing, credentials and key accessibility.
 Foreground recovery is mandatory; late OS callbacks pass the same deletion and ownership checks; no delivery deadline is
 promised. Platform builds, device runs and a `Bsync.Maui` package (E4, E6, R7) are tracked in
-[implementation plan](implementation-plan.md). **Status:** Accepted as recipes; platform gates open.
+[implementation plan](implementation-plan.md). **Status:** Superseded for the runtime by ADR-048; the hosts stay samples.
+
+### ADR-048: `Bsync.Maui`, a platform package outside the portable graph
+
+The background runtime, the WorkManager and `BGTaskScheduler` schedulers, background URLSession downloads with their
+durable inbox, and a secure-storage key provider become the `Bsync.Maui` package (E4). It targets `net10.0` (the
+platform-neutral parts, tested with the core suite) and, with `-p:BsyncMauiPlatforms=true` on a host with the workloads,
+`net10.0-android`, `net10.0-ios` and `net10.0-maccatalyst`; the portable solution and CI never need mobile workloads, and
+the package is packed by the manually dispatched native workflow rather than the portable release pipeline. It takes
+secure-storage accessors as delegates instead of depending on MAUI Essentials, so non-MAUI native hosts can pass their
+own Keychain or Keystore access. Long Android transfers run as WorkManager long-running work in a `dataSync`
+foreground service rather than a hand-written service, so retries, constraints and uniqueness stay WorkManager's. A
+locked device is a deferral everywhere: the key provider reports unavailable, the runtime returns `KeyUnavailable`, and
+the schedulers retry. Support tier: Build-only until device runs (E6, R7). **Status:** Accepted (E4).
 
 ---
 
@@ -502,7 +643,8 @@ fixtures (R3) are tracked in [implementation plan](implementation-plan.md). **St
 
 ### ADR-012: Packaging, support tiers, target framework
 
-`net10.0` only. Packages split only at real dependency boundaries (six packages); single-SDK integrations (S3, MAUI) are
+`net10.0` only. Packages split at real dependency boundaries and, since 0.6.0, at feature boundaries of the core (ADR-051);
+single-SDK integrations (S3, MAUI) are
 sample recipes. Native database binaries never enter the WebAssembly graph and server code never enters the client
 bundle. Support tiers: *Verified* (executed tests with recorded versions), *Build-only*, *Planned*; nothing is called
 supported without Verified evidence. Publishing is a separate, explicitly authorized action. API reduction (D1) and
@@ -544,7 +686,7 @@ qualifier says where), **Partial** (gap stated), **Open**.
 | I14 | Recovery and reset preserve pending edits. | Enforced (reference, SQLite) | `RandomSchedulesWithRestoresConverge`; SQLite rebuild. |
 | I15 | No partial logical writes on cancellation; post-commit cancellation is an unknown outcome. | Partial | Cooperative only; ignored cancellation delays shutdown. |
 | I16 | Truthful confirmation levels. | Partial | No server "current up to" watermark exposed. |
-| I17 | Schema compatibility; old clients cannot erase unknown fields. | Partial | Only with `[JsonExtensionData]` (C5, C6). Store schemas migrate forward; newer refused. |
+| I17 | Schema compatibility; old clients cannot erase unknown fields. | Yes | With a schema history (`SyncEndpointOptions.Migrations`, C5) the server keeps the stored members an older client does not send; otherwise with `[JsonExtensionData]`. Store schemas migrate forward; newer refused. |
 | I18 | Equal authorization and business rules on every host. | Enforced (reference) | All hosts call the same authority (`HostEquivalence`). |
 | I19 | Rejected or conflicting records do not block independent work. | Enforced (reference, PostgreSQL) | Parking, conflict budget, groups. Deterministic server exceptions still loop as 503 (A3). |
 | I20 | Eventual convergence under stated assumptions after quiescence. | Partial | 60 seeded schedules, four policies, restores, groups; assumptions below. |
