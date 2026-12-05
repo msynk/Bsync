@@ -1,3 +1,7 @@
+**Note**: moved to bitfoundation labs (https://github.com/bitfoundation/bitlabs)
+
+---
+
 # Bsync
 
 Local-first document replication for .NET and Blazor: local writes that never wait for the network,
